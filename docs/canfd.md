@@ -98,6 +98,10 @@ mappings = [
 zencan-build rejects PDO defaults over 8 bytes in classic mode ("mappings exceed one CAN frame") or
 over 64 bytes in CAN FD mode, and rejects CAN FD PDO defaults that keep RTR enabled.
 
+Mappings written at runtime are checked against the same limit. Writing a mapping count (sub 0 of
+0x1600+ or 0x1A00+) whose entries exceed one frame, or rewriting an active entry so that they do,
+is refused with abort code 0x06040042 (`PdoTooLong`), in both formats.
+
 ### 2. Use the generated frame type in the application
 
 The generated module exports the frame type it was built for, as `Frame`:
@@ -184,8 +188,6 @@ let manager = BusManager::new(ClassicAdapter::new(tx), ClassicAdapter::new(rx));
   frames, so a client must listen on a CAN FD capable socket (`open_socketcan_fd`).
 - **Bus compatibility.** CAN FD frames are protocol errors for controllers that only know classic
   CAN. Every node on the bus must be CAN FD capable, or at least CAN FD tolerant.
-- **PDO mappings written over SDO at runtime** are not checked against the frame size. As before
-  CAN FD, mappings beyond the frame capacity are just not transmitted.
 - **stm32l5-minimal runs its data phase at 1 Mbit/s.** Faster rates need transceiver delay
   compensation, which fdcan 0.2 does not configure.
 
@@ -240,5 +242,3 @@ deviations:
 - **Sub-byte PDO mapping.** Still unsupported (`pdo.rs` only accepts multiples of 8 bits).
 - **SRDO, LSS on CAN FD, DBC generation for CAN FD.**
 - **Transceiver delay compensation** in the fdcan-based examples, for data phases above 1 Mbit/s.
-- **Runtime PDO mapping validation**: reject a mapping count whose total exceeds the frame size
-  (abort code 0x06040042), for both formats.
