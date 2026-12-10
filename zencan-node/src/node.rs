@@ -7,8 +7,7 @@ use zencan_common::{
     can::{CanId, CanMessage},
     object_model::object_ids,
     protocol::{
-        Heartbeat, LssIdentity, NmtCommandSpecifier, NmtState, SyncObject, ZencanMessage,
-        LSS_RESP_ID,
+        Heartbeat, LssIdentity, NmtCommand, NmtCommandSpecifier, NmtState, SyncObject, LSS_RESP_ID,
     },
     AtomicCell, NodeId,
 };
@@ -436,7 +435,10 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
 
         // Process NMT
         if let Some(msg) = self.mbox.read_nmt_mbox() {
-            if let Ok(ZencanMessage::NmtCommand(cmd)) = msg.try_into() {
+            // The mailbox only holds frames with the NMT command ID. They are decoded as such
+            // rather than through `ZencanMessage`, which would link the decoders of every other
+            // message type into the node.
+            if let Ok(cmd) = NmtCommand::try_from(msg) {
                 self.message_count += 1;
                 // We cannot respond to NMT commands if we do not have a valid node ID
 
