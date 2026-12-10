@@ -4,8 +4,11 @@
 //! `frame_format = "fd"`, and runs on a simulated CAN FD bus.
 use integration_tests::{object_dict1, object_dict4, prelude::*};
 use serial_test::serial;
-use zencan_client::nmt_master::NmtMaster;
-use zencan_common::can::{AsyncCanReceiver, AsyncCanSender, CanFdMessage, CanFrame, CanId};
+use zencan_client::{nmt_master::NmtMaster, EmcyListener};
+use zencan_common::{
+    can::{AsyncCanReceiver, AsyncCanSender, CanFdMessage, CanFrame, CanId},
+    protocol::{emcy_code, error_register, EmcyMessage},
+};
 use zencan_node::object_dict::ObjectAccess as _;
 
 const FD_NODE_ID: u8 = 3;
@@ -282,6 +285,149 @@ async fn test_fd_padded_nmt_and_sync() {
             }
         }
         assert_eq!(1, tpdos);
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}
+
+/// Put the EMCY producer of the FD node back to its initial state, see `emcy_test.rs`
+fn reset_emcy() {
+    let od = object_dict4::get_od();
+    od.object1014()
+        .write(0, &(1u32 << 31 | 0x80).to_le_bytes())
+        .unwrap();
+    od.node_state().emcy().clear_all();
+    od.object1003().write(0, &[0]).unwrap();
+    od.object1014().reset_object();
+    od.object1015().reset_object();
+}
+
+/// Resets the EMCY state when created, and when dropped
+struct CleanEmcy;
+
+impl CleanEmcy {
+    fn new() -> Self {
+        reset_emcy();
+        Self
+    }
+}
+
+impl Drop for CleanEmcy {
+    fn drop(&mut self) {
+        reset_emcy();
+    }
+}
+
+/// Take the EMCY frames (IDs 0x81..=0xFF) received so far
+fn take_emcy(rx: &mut SimBusReceiver<CanFdMessage>) -> Vec<CanFdMessage> {
+    let mut frames = Vec::new();
+    while let Some(frame) = rx.try_recv() {
+        if matches!(frame.id(), CanId::Std(id) if (0x81..=0xFF).contains(&id)) {
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+/// EMCY messages are 8 bytes in CiA 301 format on CAN FD too, and the object dictionary of the node
+/// exposes the same objects
+#[serial]
+#[tokio::test]
+async fn test_fd_emcy_frames_and_objects() {
+    let _clean = CleanEmcy::new();
+    let od = object_dict4::get_od();
+    let mut bus = SimBus::<CanFdMessage>::new();
+    bus.add_node(od.node_mbox());
+    let mut node = fd_node();
+    let mut client = get_fd_sdo_client(&mut bus, FD_NODE_ID);
+    let mut rx = bus.new_receiver();
+
+    let test_task = move |mut ctx: TestContext| async move {
+        let emcy = od.node_state().emcy();
+        rx.flush();
+
+        let code = emcy_code::TEMPERATURE | 0x01;
+        assert_eq!(
+            Ok(true),
+            emcy.raise(code, error_register::TEMPERATURE, [1, 2, 3, 4, 5])
+        );
+        ctx.wait_for_process(2).await;
+
+        let frames = take_emcy(&mut rx);
+        assert_eq!(1, frames.len(), "{:?}", frames);
+        assert_eq!(CanId::std(0x80 + FD_NODE_ID as u16), frames[0].id());
+        assert_eq!(8, frames[0].len());
+        assert_eq!(8, frames[0].on_wire_len());
+        assert_eq!(&[0x01, 0x40, 0x09, 1, 2, 3, 4, 5], frames[0].data());
+
+        assert_eq!(0x09, client.read_u8(0x1001, 0).await.unwrap());
+        assert_eq!(1, client.read_u8(0x1003, 0).await.unwrap());
+        assert_eq!(
+            0x4001 | 0x09 << 16 | 1 << 24,
+            client.read_u32(0x1003, 1).await.unwrap()
+        );
+        assert_eq!(
+            0x80 + FD_NODE_ID as u32,
+            client.read_u32(0x1014, 0).await.unwrap()
+        );
+
+        // Clearing: the error reset frame, also 8 bytes
+        assert!(emcy.clear(code));
+        ctx.wait_for_process(2).await;
+        let frames = take_emcy(&mut rx);
+        assert_eq!(1, frames.len(), "{:?}", frames);
+        assert_eq!(CanId::std(0x80 + FD_NODE_ID as u16), frames[0].id());
+        assert_eq!(8, frames[0].len());
+        assert_eq!(&[0; 8], frames[0].data());
+        assert_eq!(0, client.read_u8(0x1001, 0).await.unwrap());
+        assert_eq!(2, client.read_u8(0x1003, 0).await.unwrap());
+        assert_eq!(0x0000_0000, client.read_u32(0x1003, 1).await.unwrap());
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}
+
+/// A classic CAN master on a CAN FD bus receives the EMCY messages of the FD node
+#[serial]
+#[tokio::test]
+async fn test_fd_emcy_received_by_classic_listener() {
+    let _clean = CleanEmcy::new();
+    let od = object_dict4::get_od();
+    let mut bus = SimBus::<CanFdMessage>::new();
+    bus.add_node(od.node_mbox());
+    let mut node = fd_node();
+    let mut listener = EmcyListener::new(bus.new_classic_receiver());
+    let mut other_node = EmcyListener::new(bus.new_classic_receiver()).with_node(FD_NODE_ID + 1);
+
+    let test_task = move |mut ctx: TestContext| async move {
+        let emcy = od.node_state().emcy();
+
+        emcy.raise(
+            emcy_code::VOLTAGE | 0x02,
+            error_register::VOLTAGE,
+            [5, 4, 3, 2, 1],
+        )
+        .unwrap();
+        ctx.wait_for_process(2).await;
+        assert_eq!(
+            EmcyMessage {
+                node: FD_NODE_ID,
+                error_code: 0x3002,
+                error_register: 0x05,
+                data: [5, 4, 3, 2, 1],
+            },
+            listener.recv().await.unwrap()
+        );
+
+        assert!(emcy.clear(emcy_code::VOLTAGE | 0x02));
+        ctx.wait_for_process(2).await;
+        let reset = listener.recv().await.unwrap();
+        assert_eq!(FD_NODE_ID, reset.node);
+        assert!(reset.is_error_reset());
+        assert_eq!(0, reset.error_register);
+
+        assert!(listener.try_recv().is_none());
+        assert!(other_node.try_recv().is_none());
     };
 
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
