@@ -30,6 +30,8 @@ I like CAN, and I wanted to make it easy to build devices with lots of communica
 - Support software version reporting and bootloading over the bus
 - Support CAN FD: PDOs of up to 64 bytes, selected per node in the device config, at no cost to
   classic CAN nodes (see [docs/canfd.md](docs/canfd.md))
+- Support emergency (EMCY) messages for error reporting, selected per node in the device config (see
+  [docs/emcy.md](docs/emcy.md))
 - Support bulk data transfer
 - Generate EDS and DBC files for integration into existing tools
 - Support persistence of configuration to flash via application provided callbacks
