@@ -517,11 +517,13 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
                 }
                 if let Some(new_data) = rpdo.data.buffered_value.take() {
                     rpdo.store_pdo_data(&new_data);
+                    // The count may cover entries which were never written. Like store_pdo_data,
+                    // stop at the first of them.
                     let mapping: heapless::Vec<MappingEntry<'static>, N_MAPPING_PARAMS> =
                         rpdo.data.mapping_params[..rpdo.data.valid_maps.load().into()]
                             .iter()
                             .map(AtomicCell::load)
-                            .map(|entry| entry.try_get_valid_entry().unwrap())
+                            .map_while(|entry| entry.try_get_valid_entry())
                             .collect();
                     self.callbacks.pdo_received(i as u8, mapping.as_slice());
                     update_flag = true;
