@@ -19,7 +19,7 @@ use crate::{
     node_mbox::NodeMbox,
     node_state::NmtStateAccess as _,
     object_dict::{ODEntry, ObjectDictionary, ObjectLookup},
-    pdo::{MappingEntry, N_MAPPING_PARAMS},
+    pdo::{MappingEntry, Pdo, N_MAPPING_PARAMS},
     sdo_server::SdoServer,
     NodeState,
 };
@@ -268,16 +268,19 @@ fn read_autostart(od: &dyn ObjectLookup<'_>) -> Option<bool> {
 ///
 /// `C` receives the events the node reports: see [`NodeCallbacks`]. `F` is the CAN frame type
 /// exchanged with the driver through the [`NodeMbox`]: [`CanMessage`] (classic CAN, the default) or
-/// [`CanFdMessage`](zencan_common::can::CanFdMessage) (CAN FD).
+/// [`CanFdMessage`](zencan_common::can::CanFdMessage) (CAN FD). `M` is the number of mapping
+/// entries of the node's PDOs, [`N_MAPPING_PARAMS`] by default. `F` and `M` are those of the
+/// [`NodeMbox`] and [`NodeState`] the node is created with.
 #[allow(missing_debug_implementations)]
-pub struct Node<'a, C = Callbacks<'a>, F: NodeFrame = CanMessage> {
+pub struct Node<'a, C = Callbacks<'a>, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS>
+{
     node_id: NodeId,
     sdo_server: SdoServer<'static>,
     lss_slave: LssSlave,
     message_count: u32,
     od: &'static dyn ObjectDictionary<'static>,
-    mbox: &'static NodeMbox<F>,
-    state: &'static NodeState<'static, F>,
+    mbox: &'static NodeMbox<F, M>,
+    state: &'static NodeState<'static, F, M>,
     reassigned_node_id: Option<NodeId>,
     next_heartbeat_time_us: u64,
     heartbeat_period_ms: u16,
@@ -288,7 +291,7 @@ pub struct Node<'a, C = Callbacks<'a>, F: NodeFrame = CanMessage> {
     _callbacks_lifetime: PhantomData<&'a ()>,
 }
 
-impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
+impl<C: NodeCallbacks, F: NodeFrame, const M: usize> Node<'_, C, F, M> {
     /// Create a new [`Node`]
     ///
     /// # Arguments
@@ -300,8 +303,8 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
     pub fn new(
         node_id: NodeId,
         callbacks: C,
-        mbox: &'static NodeMbox<F>,
-        state: &'static NodeState<'static, F>,
+        mbox: &'static NodeMbox<F, M>,
+        state: &'static NodeState<'static, F, M>,
         od: &'static dyn ObjectDictionary,
     ) -> Self {
         let message_count = 0;
@@ -517,15 +520,15 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
                 }
                 if let Some(new_data) = rpdo.data.buffered_value.take() {
                     rpdo.store_pdo_data(&new_data);
-                    // The count may cover entries which were never written. Like store_pdo_data,
-                    // stop at the first of them.
-                    let mapping: heapless::Vec<MappingEntry<'static>, N_MAPPING_PARAMS> =
-                        rpdo.data.mapping_params[..rpdo.data.valid_maps.load().into()]
-                            .iter()
-                            .map(AtomicCell::load)
-                            .map_while(|entry| entry.try_get_valid_entry())
-                            .collect();
-                    self.callbacks.pdo_received(i as u8, mapping.as_slice());
+                    // The copy of the mappings made for the callback grows with M. Nodes with more
+                    // mapping entries than the default make it out of line, so that it is only on
+                    // the stack during the callback. Nodes with the default keep it inline, which
+                    // is smaller on thumbv6m.
+                    if M > N_MAPPING_PARAMS {
+                        self.notify_pdo_received_outlined(i as u8, rpdo);
+                    } else {
+                        self.notify_pdo_received(i as u8, rpdo);
+                    }
                     update_flag = true;
                 }
             }
@@ -548,6 +551,25 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
         }
 
         update_flag
+    }
+
+    /// Report a received RPDO, with its active mappings, to the callbacks
+    #[inline(always)]
+    fn notify_pdo_received(&mut self, index: u8, rpdo: &Pdo<'static, F, M>) {
+        // The count may cover entries which were never written. Like store_pdo_data, stop at the
+        // first of them.
+        let mapping: heapless::Vec<MappingEntry<'static>, M> = rpdo.data.mapping_params
+            [..rpdo.data.valid_maps.load().into()]
+            .iter()
+            .map(AtomicCell::load)
+            .map_while(|entry| entry.try_get_valid_entry())
+            .collect();
+        self.callbacks.pdo_received(index, mapping.as_slice());
+    }
+
+    #[inline(never)]
+    fn notify_pdo_received_outlined(&mut self, index: u8, rpdo: &Pdo<'static, F, M>) {
+        self.notify_pdo_received(index, rpdo);
     }
 
     fn handle_nmt_command(&mut self, cmd: NmtCommandSpecifier) {
@@ -881,5 +903,100 @@ mod tests {
                 "enter_preoperational",
             ]
         );
+    }
+
+    /// Records the RPDOs a node reports, as (PDO number, mapped (index, sub, length))
+    #[derive(Default)]
+    struct PdoRecorder {
+        received: Vec<(u8, Vec<(u16, u8, u8)>)>,
+    }
+
+    impl NodeCallbacks for PdoRecorder {
+        fn pdo_received(&mut self, pdo: u8, mapping: &[crate::pdo::MappingEntry<'static>]) {
+            let mapping = mapping
+                .iter()
+                .map(|entry| (entry.index, entry.sub, entry.length))
+                .collect();
+            self.received.push((pdo, mapping));
+        }
+    }
+
+    /// A CAN FD node whose PDOs hold 64 mapping entries reports all of them for a received RPDO
+    #[test]
+    fn test_node_reports_rpdo_with_64_mappings() {
+        use crate::pdo::{Pdo, PdoData, PdoDefaults};
+        use zencan_common::{
+            can::{CanFdMessage, CanId},
+            AtomicCell,
+        };
+
+        // 64 one-byte mappings of the same object: the last byte of the PDO wins
+        const MAPPINGS: [u32; 64] = [(0x2000 << 16) | 8; 64];
+
+        struct ByteObject {
+            value: ScalarFieldU8,
+        }
+        impl ProvidesSubObjects for ByteObject {
+            fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
+                (sub == 0).then_some((SubInfo::new_u8().rw_access(), &self.value))
+            }
+
+            fn object_code(&self) -> ObjectCode {
+                ObjectCode::Var
+            }
+        }
+
+        let object2000 = Box::leak(Box::new(ByteObject {
+            value: ScalarFieldU8::new(0),
+        }));
+        let entries = Box::leak(Box::new([ODEntry {
+            index: 0x2000,
+            object: &*object2000,
+        }]));
+        let od = Box::leak(Box::new(TestOd { entries }));
+
+        let pdo_nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)));
+        let data = Box::leak(Box::new(PdoData::<CanFdMessage, 64>::default()));
+        let defaults = Box::leak(Box::new(PdoDefaults::new(
+            0x200, false, true, true, true, 254, &MAPPINGS,
+        )));
+        let rpdos = Box::leak(Box::new([Pdo::new(&*od, pdo_nmt_state, data, defaults)]));
+        rpdos[0].init_defaults();
+
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, CanFdMessage>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new_generic(
+            rpdos,
+            &[],
+            tx_queue,
+            sdo_buffer,
+        )));
+        let state = Box::leak(Box::new(NodeState::new(rpdos, &[])));
+        // The frame type and the number of mapping entries are inferred from the mailbox
+        let mut node = Node::new(
+            NodeId::new(1).unwrap(),
+            PdoRecorder::default(),
+            mbox,
+            state,
+            od,
+        );
+        node.process(0);
+
+        let start: CanMessage = NmtCommand {
+            cs: NmtCommandSpecifier::Start,
+            node: 1,
+        }
+        .into();
+        mbox.store_message(start.try_into().unwrap()).unwrap();
+        node.process(0);
+        assert_eq!(NmtState::Operational, node.nmt_state());
+
+        let payload: Vec<u8> = (1..=64).collect();
+        mbox.store_message(CanFdMessage::new(CanId::Std(0x201), &payload))
+            .unwrap();
+        assert!(node.process(0));
+
+        assert_eq!(vec![(0, vec![(0x2000, 0, 1); 64])], node.callbacks.received);
+        assert_eq!(64, object2000.value.load());
     }
 }
