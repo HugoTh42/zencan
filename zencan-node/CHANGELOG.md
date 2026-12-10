@@ -26,8 +26,22 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   have turned every node of a workspace into a 64-byte one as soon as one node used CAN FD. The
   device config is per node, and already drives code generation.
 
+- The number of mapping entries per PDO is configurable. See
+  [docs/canfd.md](../docs/canfd.md#mapping-entries).
+  - A `max_mappings` setting in the `[pdos]` section of the device config (zencan-build), from 1 to
+    64, 8 by default. The generated module exports it as `MAX_PDO_MAPPINGS`.
+  - `PdoData`, `Pdo`, `PdoCommObject`, `PdoMappingObject`, `NodeMbox`, `NodeState` and `Node` take a
+    const parameter `M`, the number of mapping entries, which defaults to `N_MAPPING_PARAMS` (8), so
+    existing code compiles unchanged. `MAX_MAPPING_PARAMS` (64) is the largest value.
+  - `NodeMbox::new_generic`, to build a mailbox for any `M`. `NodeMbox::new` is for the default.
+
 ### Changed
 
+- **Breaking:** `DevicePdoConfig` (zencan-build) has a new public field `max_mappings`. Struct
+  literals must set it, e.g. with `..Default::default()`.
+- The mapping objects 0x1600+ and 0x1A00+ declare `max_mappings` sub objects, instead of 64 of which
+  only 8 could be used. A sub index above `max_mappings` now gives `NoSuchSubIndex`, and a mapping
+  count above it `PdoTooLong`.
 - `NodeMbox`, `Node`, `NodeState`, `Pdo`, `PdoData`, `PdoCommObject` and `PdoMappingObject` take a
   frame type parameter, and the CAN transport traits (`CanSender`, `CanReceiver`, `AsyncCanSender`,
   `AsyncCanReceiver`, `CanSendError`) take a frame type parameter. All default to `CanMessage`, so
