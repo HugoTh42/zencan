@@ -1,6 +1,8 @@
 //! Assemble a dictionary from per-object generators.
 use crate::{
-    device_config::{DeviceConfig, FrameFormat, PdoDefaultConfig},
+    device_config::{
+        invalid_max_mappings, DeviceConfig, FrameFormat, PdoDefaultConfig, MAX_MAPPINGS_RANGE,
+    },
     errors::CompileError,
     object_build_spec::ObjectImplementation,
     system_objects::{
@@ -33,6 +35,13 @@ fn validate_pdo_defaults(
     specs: &[crate::object_build_spec::ObjectBuildSpec],
 ) -> Result<(), CompileError> {
     use crate::object_build_spec::ObjectBuildShape;
+    // Configs loaded from TOML are checked when parsed; this covers those built in code
+    let max_mappings = dev.pdos.max_mappings as usize;
+    if !MAX_MAPPINGS_RANGE.contains(&dev.pdos.max_mappings) {
+        return Err(CompileError::InvalidPdoDefaults {
+            message: invalid_max_mappings(dev.pdos.max_mappings),
+        });
+    }
     for (transmit, count, defaults) in [
         (true, dev.pdos.num_tpdo, &dev.pdos.tpdo_defaults),
         (false, dev.pdos.num_rpdo, &dev.pdos.rpdo_defaults),
@@ -55,14 +64,11 @@ fn validate_pdo_defaults(
             let mapped_bits = cfg.mappings.iter().map(|m| m.size as usize).sum::<usize>();
             match dev.can.frame_format {
                 FrameFormat::Classic => {
-                    if cfg.mappings.len() > 8 || mapped_bits > 64 {
+                    if mapped_bits > 64 {
                         return Err(invalid("mappings exceed one CAN frame"));
                     }
                 }
                 FrameFormat::Fd => {
-                    if cfg.mappings.len() > 8 {
-                        return Err(invalid("more than 8 mappings"));
-                    }
                     if mapped_bits > 8 * FrameFormat::Fd.max_len() {
                         return Err(invalid("mappings exceed one CAN FD frame (64 bytes)"));
                     }
@@ -72,6 +78,13 @@ fn validate_pdo_defaults(
                         ));
                     }
                 }
+            }
+            // Checked after the frame length, so that too many mappings for a classic frame are
+            // reported as exceeding the frame
+            if cfg.mappings.len() > max_mappings {
+                return Err(invalid(&format!(
+                    "more than {max_mappings} mappings, the max_mappings of the [pdos] section"
+                )));
             }
             for mapping in &cfg.mappings {
                 let object = specs
@@ -171,6 +184,7 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
         FrameFormat::Classic => quote!(zencan_node::common::can::CanMessage),
         FrameFormat::Fd => quote!(zencan_node::common::can::CanFdMessage),
     };
+    let max_mappings = proc_macro2::Literal::u8_unsuffixed(dev.pdos.max_mappings);
     let nr = dev.pdos.num_rpdo as usize;
     let nt = dev.pdos.num_tpdo as usize;
     let rp = (0..nr).map(|i| {
@@ -184,16 +198,26 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
     Ok(quote! {
         #[allow(non_snake_case, unused_imports, dead_code, clippy::redundant_closure)]
         mod objects {
-            use zencan_node::{NodeState, NodeMbox, SDO_BUFFER_SIZE};
+            use zencan_node::SDO_BUFFER_SIZE;
             use zencan_node::common::{i24, u24, protocol::AbortCode};
             use zencan_node::common::object_model::{TimeOfDay, TimeDifference};
             use zencan_node::object_dict::*;
-            use zencan_node::pdo::{Pdo, PdoData, PdoDefaults, PdoCommObject, PdoMappingObject};
+            use zencan_node::pdo::PdoDefaults;
             use zencan_node::storage::StorageCommandObject;
             use zencan_node::priority_queue::PriorityQueue;
             use zencan_node::init_cell::{InitCell, StaticStorage};
             /// The CAN frame type exchanged with the node, as selected by the device config
             pub type Frame = #frame;
+            /// The maximum number of mapping entries per PDO, as selected by the device config
+            pub const MAX_PDO_MAPPINGS: usize = #max_mappings;
+            // The node types, for PDOs of MAX_PDO_MAPPINGS mapping entries
+            type PdoData<'a, F> = zencan_node::pdo::PdoData<'a, F, MAX_PDO_MAPPINGS>;
+            type Pdo<'a, F> = zencan_node::pdo::Pdo<'a, F, MAX_PDO_MAPPINGS>;
+            type PdoCommObject<'a, F> = zencan_node::pdo::PdoCommObject<'a, F, MAX_PDO_MAPPINGS>;
+            type PdoMappingObject<'a, F> =
+                zencan_node::pdo::PdoMappingObject<'a, F, MAX_PDO_MAPPINGS>;
+            type NodeState<'a, F> = zencan_node::NodeState<'a, F, MAX_PDO_MAPPINGS>;
+            type NodeMbox<F> = zencan_node::NodeMbox<F, MAX_PDO_MAPPINGS>;
             #definitions
             #allocations
             static DICT: InitCell<ObjectDict> = InitCell::new();
@@ -303,7 +327,7 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
                     let node_state = NODE_STATE.write(NodeState::new(rpdos, tpdos));
                     #constructors
 
-                    NODE_MBOX.write(NodeMbox::new(
+                    NODE_MBOX.write(NodeMbox::new_generic(
                         rpdos, tpdos, &TX_QUEUE, &mut *core::ptr::addr_of_mut!(SDO_BUFFER),
                     ));
                     ObjectDict { _private: () }
@@ -326,5 +350,159 @@ pub fn device_config_to_string(dev: &DeviceConfig, format: bool) -> Result<Strin
         ))
     } else {
         Ok(tokens.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_config_to_string;
+    use crate::{device_config::DeviceConfig, errors::CompileError};
+    use assertables::assert_contains;
+
+    /// A device with 64 mappable one-byte sub objects, whose TPDO 0 maps the first `mapped` of them
+    fn config(pdos: &str, can: &str, mapped: usize) -> DeviceConfig {
+        let mappings: Vec<String> = (1..=mapped)
+            .map(|sub| format!("{{ index = 0x2000, sub = {sub}, size = 8 }}"))
+            .collect();
+        let values = ["0"; 64].join(", ");
+        DeviceConfig::load_from_str(&format!(
+            r#"
+            device_name = "test"
+            {can}
+            [identity]
+            vendor_id = 0
+            product_code = 1
+            revision_number = 2
+
+            [pdos]
+            {pdos}
+
+            [pdos.tpdo.0]
+            enabled = true
+            cob_id = 0x180
+            add_node_id = true
+            rtr_disabled = true
+            transmission_type = 254
+            mappings = [{mappings}]
+
+            [[objects]]
+            index = 0x2000
+            parameter_name = "Bytes"
+            object_type = "array"
+            data_type = "uint8"
+            access_type = "rw"
+            array_size = 64
+            default_value = [{values}]
+            pdo_mapping = "both"
+            "#,
+            mappings = mappings.join(", "),
+        ))
+        .unwrap()
+    }
+
+    const FD: &str = "[can]\nframe_format = \"fd\"";
+
+    /// Generated code with all whitespace removed, to match regardless of formatting
+    fn generated_code(config: &DeviceConfig) -> String {
+        let code = device_config_to_string(config, false).unwrap();
+        code.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    fn error_message(config: &DeviceConfig) -> String {
+        match device_config_to_string(config, false).unwrap_err() {
+            CompileError::InvalidPdoDefaults { message } => message,
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn default_max_mappings_is_exported_as_8() {
+        let code = generated_code(&config("", "", 8));
+        assert_contains!(code, "pubconstMAX_PDO_MAPPINGS:usize=8;");
+        // The generated types are built for it
+        assert_contains!(
+            code,
+            "typeNodeMbox<F>=zencan_node::NodeMbox<F,MAX_PDO_MAPPINGS>;"
+        );
+        assert_contains!(
+            code,
+            "typePdoData<'a,F>=zencan_node::pdo::PdoData<'a,F,MAX_PDO_MAPPINGS>;"
+        );
+    }
+
+    #[test]
+    fn max_mappings_is_exported() {
+        let code = generated_code(&config("max_mappings = 64", FD, 64));
+        assert_contains!(code, "pubconstMAX_PDO_MAPPINGS:usize=64;");
+        let code = generated_code(&config("max_mappings = 2", "", 2));
+        assert_contains!(code, "pubconstMAX_PDO_MAPPINGS:usize=2;");
+    }
+
+    #[test]
+    fn defaults_are_limited_to_max_mappings() {
+        // Exactly max_mappings entries are accepted, one more is not, in both frame formats
+        for (max_mappings, can) in [(2, ""), (4, FD), (8, FD), (16, FD), (64, FD)] {
+            let pdos = format!("max_mappings = {max_mappings}");
+            assert!(device_config_to_string(&config(&pdos, can, max_mappings), false).is_ok());
+            if max_mappings < 64 {
+                assert_contains!(
+                    error_message(&config(&pdos, can, max_mappings + 1)),
+                    &format!("TPDO 0: more than {max_mappings} mappings")
+                );
+            }
+        }
+        // The default limit is 8
+        assert!(device_config_to_string(&config("", FD, 8), false).is_ok());
+        assert_contains!(error_message(&config("", FD, 9)), "more than 8 mappings");
+    }
+
+    #[test]
+    fn frame_length_still_limits_defaults() {
+        // 9 one-byte entries fit in 16 mapping entries, but not in a classic frame
+        assert_contains!(
+            error_message(&config("max_mappings = 16", "", 9)),
+            "mappings exceed one CAN frame"
+        );
+        assert!(device_config_to_string(&config("max_mappings = 16", "", 8), false).is_ok());
+        // 64 two-byte entries do not fit in a CAN FD frame
+        let mut wide = config("max_mappings = 64", FD, 64);
+        wide.objects.clear();
+        wide.objects = DeviceConfig::load_from_str(
+            r#"
+            device_name = "test"
+            [identity]
+            vendor_id = 0
+            product_code = 1
+            revision_number = 2
+            [[objects]]
+            index = 0x2000
+            object_type = "array"
+            data_type = "uint16"
+            access_type = "rw"
+            array_size = 64
+            pdo_mapping = "both"
+            "#,
+        )
+        .unwrap()
+        .objects;
+        for mapping in &mut wide.pdos.tpdo_defaults.get_mut(&0).unwrap().mappings {
+            mapping.size = 16;
+        }
+        assert_contains!(
+            error_message(&wide),
+            "mappings exceed one CAN FD frame (64 bytes)"
+        );
+    }
+
+    #[test]
+    fn max_mappings_set_in_code_is_validated() {
+        for value in [0, 65] {
+            let mut config = config("", "", 1);
+            config.pdos.max_mappings = value;
+            assert_contains!(
+                error_message(&config),
+                &format!("max_mappings is {value}, but must be between 1 and 64")
+            );
+        }
     }
 }

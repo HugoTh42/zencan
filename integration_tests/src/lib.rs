@@ -11,6 +11,14 @@ pub mod object_dict3 {
 pub mod object_dict4 {
     zencan_node::include_modules!(EXAMPLE4);
 }
+/// A CAN FD node whose PDOs hold up to 64 mapping entries
+pub mod object_dict6 {
+    zencan_node::include_modules!(EXAMPLE6);
+}
+/// A classic CAN node whose PDOs hold up to 2 mapping entries
+pub mod object_dict7 {
+    zencan_node::include_modules!(EXAMPLE7);
+}
 pub mod sim_bus;
 pub mod utils;
 

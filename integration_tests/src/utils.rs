@@ -34,12 +34,13 @@ pub fn get_fd_sdo_client<'a>(bus: &mut SimBus<'a, CanFdMessage>, node_id: u8) ->
     )
 }
 
-/// A node the background process task can run, whatever its callbacks and frame type
+/// A node the background process task can run, whatever its callbacks, frame type and number of
+/// PDO mapping entries
 pub trait ProcessNode {
     fn process(&mut self, now_us: u64) -> bool;
 }
 
-impl<C: NodeCallbacks, F: NodeFrame> ProcessNode for Node<'_, C, F> {
+impl<C: NodeCallbacks, F: NodeFrame, const M: usize> ProcessNode for Node<'_, C, F, M> {
     fn process(&mut self, now_us: u64) -> bool {
         Node::process(self, now_us)
     }
