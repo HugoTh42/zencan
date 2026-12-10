@@ -134,10 +134,15 @@ max_mappings = 64     # 1 to 64, 8 when absent
 - **RAM.** Every PDO, RPDO and TPDO, stores `M` mapping cells of 12 bytes each (on 32-bit targets),
   so going from 8 to 64 entries costs 672 bytes per PDO. Nodes which keep the default pay nothing,
   and a node with 1 to 7 entries needs less than before.
-- **Stack.** With 64 entries, `Node::process` needs about 1.9 kB of stack in the worst case, during
+- **Stack.** With 64 entries, `Node::process` needs about 2 kB of stack in the worst case, during
   the `pdo_received` callback path, where the active mappings are copied for the callback. For
   `M` above 8, that copy is made out of line, so it is on the stack only during the callback. This
   figure comes from the frame sizes in the disassembly, it was not measured on hardware.
+- **Changing `max_mappings` of a node with stored mappings.** Mapping objects are restored one sub
+  object at a time. Data stored by a firmware with a larger `max_mappings` does not fit a smaller
+  one: the stored count is refused, the entries which fit are restored, and the PDO runs with the
+  default count over the stored entries. Clear the stored configuration when lowering
+  `max_mappings`. Raising it is safe.
 
 ### 2. Use the generated frame type in the application
 

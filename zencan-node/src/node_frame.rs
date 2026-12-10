@@ -31,8 +31,10 @@ pub trait NodeFrame: CanFrame + TryFrom<CanMessage> + sealed::Sealed + 'static {
     ///
     /// `NodeMbox` is generic over the number of mapping entries, so its code is otherwise compiled
     /// in the application crate. An application built with shared generics, which is the case at
-    /// opt-level "s" and "z", links the copy compiled here instead. On the embedded examples, that
-    /// keeps a copy of the received frame, and the stack it needs, out of the CAN interrupt handler.
+    /// opt-level "s" and "z", links the copy compiled here instead. With LTO, as on the embedded
+    /// examples, there is no separate copy either way, and the effect is only on inlining decisions:
+    /// measured there, it saves a few tens of bytes of flash, and 8 bytes of stack in the CAN
+    /// interrupt handler of one of them. Nothing depends on it.
     #[doc(hidden)]
     fn mbox_store_message(mbox: &NodeMbox<Self>, msg: Self) -> Result<(), Self>;
 }
