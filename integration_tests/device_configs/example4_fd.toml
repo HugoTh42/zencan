@@ -102,6 +102,15 @@ data_type = "uint16"
 access_type = "rw"
 pdo_mapping = "tpdo"
 
+# Longer than any scalar, so that a mapping can exceed 64 bytes
+[[objects]]
+index = 0x2003
+parameter_name = "TPDO bytes"
+object_type = "var"
+data_type = "OctetString(16)"
+access_type = "rw"
+pdo_mapping = "tpdo"
+
 [[objects]]
 index = 0x2100
 parameter_name = "RPDO values"

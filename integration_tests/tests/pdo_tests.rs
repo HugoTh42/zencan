@@ -822,3 +822,56 @@ fn pdo_cob_id_add_node_id_during_autostart() {
     assert_eq!(rpdo.cob_id().raw(), 0x208);
     assert_eq!(tpdo.cob_id().raw(), 0x308);
 }
+
+/// A mapping longer than one classic frame is refused over SDO
+#[serial]
+#[tokio::test]
+async fn test_mapping_longer_than_frame_rejected() {
+    use object_dict1::*;
+    const NODE_ID: u8 = 1;
+
+    let od = get_od();
+    let mut bus = SimBus::new();
+    bus.add_node(od.node_mbox());
+    let mut node = Node::new(
+        NodeId::new(NODE_ID).unwrap(),
+        Callbacks::new(),
+        od.node_mbox(),
+        od.node_state(),
+        od,
+    );
+    let mut client = get_sdo_client(&mut bus, NODE_ID);
+
+    let test_task = move |_ctx: TestContext| async move {
+        // Three 32-bit entries: 12 bytes
+        client.write_u8(0x1A00, 0, 0).await.unwrap();
+        client
+            .write_u32(0x1A00, 1, (0x2000 << 16) | (1 << 8) | 32)
+            .await
+            .unwrap();
+        client
+            .write_u32(0x1A00, 2, (0x2000 << 16) | (2 << 8) | 32)
+            .await
+            .unwrap();
+        client
+            .write_u32(0x1A00, 3, (0x2001 << 16) | (1 << 8) | 32)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            SdoClientError::ServerAbort {
+                index: 0x1A00,
+                sub: 0,
+                abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong)
+            },
+            client.write_u8(0x1A00, 0, 3).await.unwrap_err()
+        );
+        assert_eq!(0, client.read_u8(0x1A00, 0).await.unwrap());
+
+        // The first two fill the frame exactly
+        client.write_u8(0x1A00, 0, 2).await.unwrap();
+        assert_eq!(2, client.read_u8(0x1A00, 0).await.unwrap());
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}

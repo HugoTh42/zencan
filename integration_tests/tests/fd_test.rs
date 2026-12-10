@@ -286,3 +286,72 @@ async fn test_fd_padded_nmt_and_sync() {
 
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
 }
+
+/// A mapping longer than one CAN FD frame is refused over SDO; one longer than a classic frame is
+/// accepted
+#[serial]
+#[tokio::test]
+async fn test_fd_mapping_longer_than_frame_rejected() {
+    let od = object_dict4::get_od();
+    let mut bus = SimBus::<CanFdMessage>::new();
+    bus.add_node(od.node_mbox());
+    let mut node = fd_node();
+    let mut client = get_fd_sdo_client(&mut bus, FD_NODE_ID);
+
+    let test_task = move |_ctx: TestContext| async move {
+        const TPDO1_MAPPING: u16 = 0x1A01;
+        let too_long = SdoClientError::ServerAbort {
+            index: TPDO1_MAPPING,
+            sub: 0,
+            abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong),
+        };
+
+        // Seven 8-byte entries, then 9 bytes of the 16-byte object 0x2003: 65 bytes
+        client.write_u8(TPDO1_MAPPING, 0, 0).await.unwrap();
+        for sub in 1..8u32 {
+            client
+                .write_u32(TPDO1_MAPPING, sub as u8, (0x2000 << 16) | (sub << 8) | 64)
+                .await
+                .unwrap();
+        }
+        client
+            .write_u32(TPDO1_MAPPING, 8, (0x2003 << 16) | 72)
+            .await
+            .unwrap();
+        assert_eq!(
+            too_long,
+            client.write_u8(TPDO1_MAPPING, 0, 8).await.unwrap_err()
+        );
+        assert_eq!(0, client.read_u8(TPDO1_MAPPING, 0).await.unwrap());
+
+        // With 8 bytes of 0x2003, the mapping fills the frame exactly
+        client
+            .write_u32(TPDO1_MAPPING, 8, (0x2003 << 16) | 64)
+            .await
+            .unwrap();
+        client.write_u8(TPDO1_MAPPING, 0, 8).await.unwrap();
+
+        // Growing an active entry past the frame is refused
+        assert_eq!(
+            SdoClientError::ServerAbort {
+                index: TPDO1_MAPPING,
+                sub: 8,
+                abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong),
+            },
+            client
+                .write_u32(TPDO1_MAPPING, 8, (0x2003 << 16) | 72)
+                .await
+                .unwrap_err()
+        );
+        assert_eq!(
+            (0x2003 << 16) | 64,
+            client.read_u32(TPDO1_MAPPING, 8).await.unwrap()
+        );
+
+        // Two 8-byte entries: 16 bytes, more than a classic frame
+        client.write_u8(TPDO1_MAPPING, 0, 2).await.unwrap();
+        assert_eq!(2, client.read_u8(TPDO1_MAPPING, 0).await.unwrap());
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}
