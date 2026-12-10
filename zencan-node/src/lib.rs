@@ -210,6 +210,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bootloader;
+pub mod emcy;
 mod identity_object;
 #[doc(hidden)]
 pub mod init_cell;

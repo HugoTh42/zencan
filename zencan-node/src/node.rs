@@ -13,6 +13,7 @@ use zencan_common::{
 };
 
 use crate::{
+    emcy::{EmcySupport, NoEmcy},
     lss_slave::{LssConfig, LssSlave},
     node_frame::NodeFrame,
     node_mbox::NodeMbox,
@@ -267,16 +268,20 @@ fn read_autostart(od: &dyn ObjectLookup<'_>) -> Option<bool> {
 ///
 /// `C` receives the events the node reports: see [`NodeCallbacks`]. `F` is the CAN frame type
 /// exchanged with the driver through the [`NodeMbox`]: [`CanMessage`] (classic CAN, the default) or
-/// [`CanFdMessage`](zencan_common::can::CanFdMessage) (CAN FD).
+/// [`CanFdMessage`](zencan_common::can::CanFdMessage) (CAN FD). `E` is the EMCY support of the node,
+/// taken from its [`NodeState`]: [`NoEmcy`] (the default) for a node which does not produce EMCY
+/// messages, which costs nothing, or [`Emcy`](crate::emcy::Emcy) for a node which has EMCY enabled
+/// in its device config. [`Node::process`] then sends the EMCY messages for the errors the
+/// application raises and clears; see the [`emcy`](crate::emcy) module.
 #[allow(missing_debug_implementations)]
-pub struct Node<'a, C = Callbacks<'a>, F: NodeFrame = CanMessage> {
+pub struct Node<'a, C = Callbacks<'a>, F: NodeFrame = CanMessage, E: EmcySupport = NoEmcy> {
     node_id: NodeId,
     sdo_server: SdoServer<'static>,
     lss_slave: LssSlave,
     message_count: u32,
     od: &'static dyn ObjectDictionary<'static>,
     mbox: &'static NodeMbox<F>,
-    state: &'static NodeState<'static, F>,
+    state: &'static NodeState<'static, F, E>,
     reassigned_node_id: Option<NodeId>,
     next_heartbeat_time_us: u64,
     heartbeat_period_ms: u16,
@@ -287,7 +292,7 @@ pub struct Node<'a, C = Callbacks<'a>, F: NodeFrame = CanMessage> {
     _callbacks_lifetime: PhantomData<&'a ()>,
 }
 
-impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
+impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport> Node<'_, C, F, E> {
     /// Create a new [`Node`]
     ///
     /// # Arguments
@@ -300,7 +305,7 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
         node_id: NodeId,
         callbacks: C,
         mbox: &'static NodeMbox<F>,
-        state: &'static NodeState<'static, F>,
+        state: &'static NodeState<'static, F, E>,
         od: &'static dyn ObjectDictionary,
     ) -> Self {
         let message_count = 0;
@@ -478,6 +483,28 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
             // time because we have not been configured
             if self.next_heartbeat_time_us < now_us {
                 self.next_heartbeat_time_us = now_us;
+            }
+        }
+
+        // Send the EMCY messages of the errors raised or cleared by the application. Without EMCY
+        // support this is compiled out, arguments included.
+        if E::ENABLED {
+            let mbox = self.mbox;
+            let nmt_state = self.nmt_state();
+            let sent = self
+                .state
+                .emcy()
+                .process(
+                    self.node_id,
+                    nmt_state,
+                    now_us,
+                    &mut |msg| match F::try_from(msg) {
+                        Ok(msg) => mbox.queue_transmit_message(msg).is_ok(),
+                        Err(_) => false,
+                    },
+                );
+            if sent {
+                self.transmit_flag = true;
             }
         }
 
@@ -692,17 +719,24 @@ impl<C: NodeCallbacks, F: NodeFrame> Node<'_, C, F> {
 const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<Node<'static, ()>>();
+    assert_send::<Node<'static, (), CanMessage, crate::emcy::Emcy<'static>>>();
 };
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
     use zencan_common::{
-        can::CanMessage,
+        can::{CanFdMessage, CanFrame, CanId, CanMessage},
         object_model::ObjectCode,
-        protocol::{NmtCommand, NmtCommandSpecifier, NmtState, NodeId},
+        protocol::{
+            emcy_code, error_register, EmcyMessage, NmtCommand, NmtCommandSpecifier, NmtState,
+            NodeId, ZencanMessage,
+        },
     };
 
     use crate::{
+        emcy::{Emcy, EmcyStorage, NoEmcy},
         object_dict::{
             ODEntry, ObjectAccess, ObjectDictionary, ObjectLookup, ProvidesSubObjects,
             ScalarFieldU8, SubInfo, SubObjectAccess,
@@ -817,6 +851,224 @@ mod tests {
         node.process(0);
         assert_eq!(NmtState::PreOperational, node.nmt_state());
     }
+
+    /// Build a node with an EMCY producer on the frame type `F`, with an empty object dictionary
+    fn emcy_node<F: crate::NodeFrame>(
+        node_id: NodeId,
+    ) -> (
+        Node<'static, (), F, Emcy<'static>>,
+        &'static NodeMbox<F>,
+        &'static Emcy<'static>,
+    ) {
+        let od = Box::leak(Box::new(TestOd { entries: &[] }));
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, F>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new(&[], &[], tx_queue, sdo_buffer)));
+        let storage = Box::leak(Box::new(EmcyStorage::<4, 4>::new()));
+        let state = Box::leak(Box::new(NodeState::with_emcy(
+            &[],
+            &[],
+            Emcy::new(storage, 0),
+        )));
+        let node = Node::new(node_id, (), mbox, state, od);
+        (node, mbox, state.emcy())
+    }
+
+    #[test]
+    fn test_node_sends_emcy() {
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
+
+        // An error raised before the node has booted is reported by the first process call, with
+        // the boot-up heartbeat. The transmit queue orders the frames by priority.
+        emcy.raise(
+            emcy_code::TEMPERATURE | 0x01,
+            error_register::TEMPERATURE,
+            [1, 2, 3, 4, 5],
+        )
+        .unwrap();
+        node.process(0);
+        assert_eq!(NmtState::PreOperational, node.nmt_state());
+        let mut frames = Vec::new();
+        while let Some(msg) = mbox.next_transmit_message() {
+            frames.push(msg);
+        }
+        assert_eq!(
+            frames,
+            [
+                CanMessage::new(CanId::Std(0x85), &[0x01, 0x40, 0x09, 1, 2, 3, 4, 5]),
+                CanMessage::new(CanId::Std(0x705), &[0x7F]),
+            ]
+        );
+        match ZencanMessage::try_from(frames[0]).unwrap() {
+            ZencanMessage::Emcy(msg) => assert_eq!(
+                msg,
+                EmcyMessage {
+                    node: 5,
+                    error_code: 0x4001,
+                    error_register: 0x09,
+                    data: [1, 2, 3, 4, 5],
+                }
+            ),
+            other => panic!("Expected EMCY, got {other:?}"),
+        }
+
+        // Nothing more until the error is cleared
+        node.process(1000);
+        assert_eq!(mbox.next_transmit_message(), None);
+        assert!(emcy.clear(emcy_code::TEMPERATURE | 0x01));
+        node.process(2000);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x85), &[0; 8]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_node_notifies_emcy_transmission() {
+        static NOTIFIED: AtomicUsize = AtomicUsize::new(0);
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
+        mbox.set_transmit_notify_callback(&|| {
+            NOTIFIED.fetch_add(1, Ordering::Relaxed);
+        });
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+        let notified = NOTIFIED.load(Ordering::Relaxed);
+
+        node.process(1);
+        assert_eq!(NOTIFIED.load(Ordering::Relaxed), notified);
+        emcy.raise(0x1000, 0, [0; 5]).unwrap();
+        node.process(2);
+        assert_eq!(NOTIFIED.load(Ordering::Relaxed), notified + 1);
+    }
+
+    #[test]
+    fn test_node_keeps_emcy_while_transmit_queue_is_full() {
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+
+        // Fill the transmit queue of 4 frames, with frames of a higher priority
+        for i in 0..4 {
+            mbox.queue_transmit_message(CanMessage::new(CanId::Std(0x10), &[i]))
+                .unwrap();
+        }
+        emcy.raise(0x1000, 0, [0; 5]).unwrap();
+        emcy.raise(0x1001, 0, [0; 5]).unwrap();
+        node.process(1);
+        for _ in 0..3 {
+            assert_eq!(mbox.next_transmit_message().unwrap().id(), CanId::Std(0x10));
+        }
+        // There is room for three frames now: both EMCY frames go out, in order
+        node.process(2);
+        assert_eq!(mbox.next_transmit_message().unwrap().id(), CanId::Std(0x10));
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(
+                CanId::Std(0x85),
+                &[0x00, 0x10, 0x01, 0, 0, 0, 0, 0]
+            ))
+        );
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(
+                CanId::Std(0x85),
+                &[0x01, 0x10, 0x01, 0, 0, 0, 0, 0]
+            ))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_node_holds_emcy_until_configured_and_started() {
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::Unconfigured);
+        emcy.raise(0x1000, 0, [0; 5]).unwrap();
+        node.process(0);
+        assert_eq!(mbox.next_transmit_message(), None);
+
+        // The node gets an ID: the EMCY goes out on the matching COB-ID, with the heartbeat
+        node.set_node_id(NodeId::new(9).unwrap());
+        node.process(1);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(
+                CanId::Std(0x89),
+                &[0x00, 0x10, 0x01, 0, 0, 0, 0, 0]
+            ))
+        );
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x709), &[0x7F]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+
+        // Nothing is sent while stopped
+        mbox.store_message(
+            NmtCommand {
+                cs: NmtCommandSpecifier::Stop,
+                node: 9,
+            }
+            .into(),
+        )
+        .unwrap();
+        node.process(2);
+        assert_eq!(NmtState::Stopped, node.nmt_state());
+        emcy.clear(0x1000);
+        node.process(3);
+        assert_eq!(mbox.next_transmit_message(), None);
+
+        mbox.store_message(
+            NmtCommand {
+                cs: NmtCommandSpecifier::Start,
+                node: 9,
+            }
+            .into(),
+        )
+        .unwrap();
+        node.process(4);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x89), &[0; 8]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_fd_node_sends_emcy_as_8_byte_fd_frame() {
+        let (mut node, mbox, emcy) = emcy_node::<CanFdMessage>(NodeId::new(5).unwrap());
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+
+        emcy.raise(emcy_code::VOLTAGE, error_register::VOLTAGE, [1, 2, 3, 4, 5])
+            .unwrap();
+        node.process(1);
+        let frame: CanFdMessage = mbox.next_transmit_message().unwrap();
+        assert_eq!(frame.id(), CanId::Std(0x85));
+        assert_eq!(frame.data(), [0x00, 0x30, 0x05, 1, 2, 3, 4, 5]);
+        assert_eq!(frame.len(), 8);
+        assert_eq!(frame.on_wire_len(), 8);
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_node_state_without_emcy_has_no_overhead() {
+        use core::mem::size_of;
+        // NodeState and Node are no bigger than the same structs without the `emcy` field: the
+        // field is a zero sized type
+        assert_eq!(size_of::<NoEmcy>(), 0);
+        assert!(
+            size_of::<NodeState<'static>>()
+                < size_of::<NodeState<'static, CanMessage, Emcy<'static>>>()
+        );
+        assert_eq!(
+            size_of::<Node<'static, ()>>(),
+            size_of::<Node<'static, (), CanMessage, Emcy<'static>>>()
+        );
+        let state: &'static NodeState<'static> = Box::leak(Box::new(NodeState::new(&[], &[])));
+        let _: &NoEmcy = state.emcy();
+    }
+
+    /// Records the events a node reports, as an application's own callbacks type would
     /// Records the events a node reports, as an application's own callbacks type would
     #[derive(Default)]
     struct EventRecorder {
