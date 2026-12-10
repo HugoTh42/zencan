@@ -1,0 +1,56 @@
+# A classic CAN node with an EMCY producer
+device_name = "Example 5 EMCY"
+hardware_version = "v1.0.0"
+software_version = "v1.0.0"
+autostart = "disabled"
+support_storage = true
+
+[identity]
+vendor_id = 1234
+product_code = 12005
+revision_number = 1
+
+[pdos]
+num_rpdo = 2
+num_tpdo = 2
+
+[pdos.tpdo.0]
+enabled = true
+cob_id = 0x180
+add_node_id = true
+transmission_type = 254
+mappings = [
+    { index = 0x2000, sub = 0, size = 32 },
+]
+
+[pdos.rpdo.0]
+enabled = true
+cob_id = 0x200
+add_node_id = true
+transmission_type = 254
+mappings = [
+    { index = 0x2001, sub = 0, size = 32 },
+]
+
+# Enables EMCY, with small sizes
+[emcy]
+max_active_errors = 4
+history_size = 4
+inhibit_time = 0
+
+[[objects]]
+index = 0x2000
+parameter_name = "TPDO value"
+object_type = "var"
+data_type = "uint32"
+access_type = "rw"
+pdo_mapping = "tpdo"
+
+[[objects]]
+index = 0x2001
+parameter_name = "RPDO value"
+object_type = "var"
+data_type = "uint32"
+access_type = "rw"
+pdo_mapping = "rpdo"
+persist = true

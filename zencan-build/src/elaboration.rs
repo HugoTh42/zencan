@@ -7,7 +7,9 @@ use zencan_common::object_model::{
 };
 
 use crate::{
-    device_config::{AutoStartConfig, BootloaderConfig, DeviceConfig, ObjectDefinition},
+    device_config::{
+        AutoStartConfig, BootloaderConfig, DeviceConfig, EmcyConfig, ObjectDefinition,
+    },
     errors::CompileError,
     object_build_spec::{
         ObjectBuildShape, ObjectBuildSpec, ObjectImplementation, RecordBuildSpec,
@@ -47,7 +49,11 @@ fn mandatory_objects(config: &DeviceConfig) -> Vec<ObjectBuildSpec> {
                     persist: false,
                 },
             }),
-            implementation: ObjectImplementation::Generated,
+            implementation: if config.emcy.is_some() {
+                ObjectImplementation::System(SystemObjectKind::ErrorRegister)
+            } else {
+                ObjectImplementation::Generated
+            },
         },
         ObjectBuildSpec {
             index: 0x1008,
@@ -502,6 +508,72 @@ fn object_storage_objects() -> Vec<ObjectBuildSpec> {
     }]
 }
 
+/// Create the EMCY object specifications, other than the error register (0x1001), which is always
+/// present
+fn emcy_objects(cfg: &EmcyConfig) -> Vec<ObjectBuildSpec> {
+    let history_element = SubObjectSpec {
+        parameter_name: "Standard Error Field".to_string(),
+        data_type: DataType::UInt32,
+        access_type: AccessType::Ro,
+        default_value: None,
+        pdo_mapping: PdoMappable::None,
+        persist: false,
+    };
+    vec![
+        ObjectBuildSpec {
+            index: 0x1003,
+            parameter_name: "Pre-defined Error Field".to_string(),
+            object_name: "object1003".to_string(),
+            // Sub 0 is the number of records, and is writable: writing 0 clears the history
+            shape: ObjectBuildShape::Array(ArraySpec::new_custom_sub0(
+                SubObjectSpec {
+                    parameter_name: "Number of Errors".to_string(),
+                    data_type: DataType::UInt8,
+                    access_type: AccessType::Rw,
+                    default_value: Some(DefaultValue::Integer(0)),
+                    pdo_mapping: PdoMappable::None,
+                    persist: false,
+                },
+                vec![history_element; cfg.history_size as usize],
+            )),
+            implementation: ObjectImplementation::System(SystemObjectKind::ErrorHistory),
+        },
+        ObjectBuildSpec {
+            index: 0x1014,
+            parameter_name: "COB-ID EMCY".to_string(),
+            object_name: "object1014".to_string(),
+            shape: ObjectBuildShape::Var(VarSpec {
+                value: SubObjectSpec {
+                    parameter_name: "COB-ID EMCY".to_string(),
+                    data_type: DataType::UInt32,
+                    access_type: AccessType::Rw,
+                    // The default is 0x80 + node ID, which depends on the node ID
+                    default_value: None,
+                    pdo_mapping: PdoMappable::None,
+                    persist: true,
+                },
+            }),
+            implementation: ObjectImplementation::System(SystemObjectKind::EmcyCobId),
+        },
+        ObjectBuildSpec {
+            index: 0x1015,
+            parameter_name: "Inhibit Time EMCY".to_string(),
+            object_name: "object1015".to_string(),
+            shape: ObjectBuildShape::Var(VarSpec {
+                value: SubObjectSpec {
+                    parameter_name: "Inhibit Time EMCY".to_string(),
+                    data_type: DataType::UInt16,
+                    access_type: AccessType::Rw,
+                    default_value: Some(DefaultValue::Integer(cfg.inhibit_time as i64)),
+                    pdo_mapping: PdoMappable::None,
+                    persist: true,
+                },
+            }),
+            implementation: ObjectImplementation::System(SystemObjectKind::EmcyInhibitTime),
+        },
+    ]
+}
+
 fn elaborate_generated_object(def: &ObjectDefinition) -> ObjectBuildSpec {
     let shape = match &def.object {
         crate::device_config::Object::Var(var_definition) => ObjectBuildShape::Var(VarSpec {
@@ -584,6 +656,10 @@ impl DeviceConfig {
         let mut objects = Vec::new();
         // Add the mandatory objects that all systems contain
         objects.extend(mandatory_objects(self));
+        // Add EMCY objects
+        if let Some(emcy) = &self.emcy {
+            objects.extend(emcy_objects(emcy));
+        }
         // Add PDO objects
         objects.extend(pdo_objects(
             self.pdos.num_rpdo as usize,
@@ -612,5 +688,104 @@ impl DeviceConfig {
             ids.insert(obj.index, obj);
         }
         Ok(objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(extra: &str) -> DeviceConfig {
+        DeviceConfig::load_from_str(&format!(
+            r#"
+            device_name = "test"
+            [identity]
+            vendor_id = 0
+            product_code = 1
+            revision_number = 2
+            {extra}
+            "#
+        ))
+        .unwrap()
+    }
+
+    fn find(specs: &[ObjectBuildSpec], index: u16) -> Option<&ObjectBuildSpec> {
+        specs.iter().find(|s| s.index == index)
+    }
+
+    #[test]
+    fn test_no_emcy_objects_without_emcy_section() {
+        let specs = config("").elaborate().unwrap();
+        for index in [0x1003, 0x1014, 0x1015] {
+            assert!(find(&specs, index).is_none(), "0x{index:x}");
+        }
+        let error_register = find(&specs, 0x1001).unwrap();
+        assert_eq!(
+            error_register.implementation,
+            ObjectImplementation::Generated
+        );
+    }
+
+    #[test]
+    fn test_emcy_objects() {
+        let specs = config("[emcy]\nhistory_size = 5\ninhibit_time = 20")
+            .elaborate()
+            .unwrap();
+
+        let error_register = find(&specs, 0x1001).unwrap();
+        assert_eq!(
+            error_register.implementation,
+            ObjectImplementation::System(SystemObjectKind::ErrorRegister)
+        );
+        let ObjectBuildShape::Var(var) = &error_register.shape else {
+            panic!("0x1001 is not a VAR")
+        };
+        assert_eq!(var.value.data_type, DataType::UInt8);
+        assert_eq!(var.value.access_type, AccessType::Ro);
+
+        let history = find(&specs, 0x1003).unwrap();
+        assert_eq!(history.parameter_name, "Pre-defined Error Field");
+        assert_eq!(
+            history.implementation,
+            ObjectImplementation::System(SystemObjectKind::ErrorHistory)
+        );
+        let ObjectBuildShape::Array(array) = &history.shape else {
+            panic!("0x1003 is not an ARRAY")
+        };
+        assert_eq!(array.elements().len(), 5);
+        assert_eq!(array.sub0_spec().access_type, AccessType::Rw);
+        for element in array.elements() {
+            assert_eq!(element.data_type, DataType::UInt32);
+            assert_eq!(element.access_type, AccessType::Ro);
+            assert_eq!(element.pdo_mapping, PdoMappable::None);
+            assert!(!element.persist);
+        }
+
+        let cob_id = find(&specs, 0x1014).unwrap();
+        assert_eq!(cob_id.parameter_name, "COB-ID EMCY");
+        assert_eq!(
+            cob_id.implementation,
+            ObjectImplementation::System(SystemObjectKind::EmcyCobId)
+        );
+        let ObjectBuildShape::Var(var) = &cob_id.shape else {
+            panic!("0x1014 is not a VAR")
+        };
+        assert_eq!(var.value.data_type, DataType::UInt32);
+        assert_eq!(var.value.access_type, AccessType::Rw);
+        assert!(var.value.persist);
+
+        let inhibit = find(&specs, 0x1015).unwrap();
+        assert_eq!(inhibit.parameter_name, "Inhibit Time EMCY");
+        assert_eq!(
+            inhibit.implementation,
+            ObjectImplementation::System(SystemObjectKind::EmcyInhibitTime)
+        );
+        let ObjectBuildShape::Var(var) = &inhibit.shape else {
+            panic!("0x1015 is not a VAR")
+        };
+        assert_eq!(var.value.data_type, DataType::UInt16);
+        assert_eq!(var.value.access_type, AccessType::Rw);
+        assert!(var.value.persist);
+        assert_eq!(var.value.default_value, Some(DefaultValue::Integer(20)));
     }
 }

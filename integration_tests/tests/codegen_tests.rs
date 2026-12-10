@@ -28,3 +28,22 @@ fn lookup_entries_reference_generated_objects() {
         od1.object2000() as *const _ as *const (),
     ));
 }
+
+#[test]
+fn emcy_objects_are_generated_only_with_an_emcy_section() {
+    // Example 5 has an [emcy] section
+    let od5 = integration_tests::object_dict5::get_od();
+    for index in [0x1001, 0x1003, 0x1014, 0x1015] {
+        assert!(find_object(od5.od_table(), index).is_some(), "0x{index:x}");
+    }
+    // Examples 1 and 3 do not: 0x1001 is the plain generated object
+    for od_table in [
+        object_dict1::get_od().od_table(),
+        object_dict3::get_od().od_table(),
+    ] {
+        assert!(find_object(od_table, 0x1001).is_some());
+        for index in [0x1003, 0x1014, 0x1015] {
+            assert!(find_object(od_table, index).is_none(), "0x{index:x}");
+        }
+    }
+}

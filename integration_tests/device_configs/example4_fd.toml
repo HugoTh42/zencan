@@ -7,6 +7,9 @@ autostart = "disabled"
 [can]
 frame_format = "fd"
 
+# Enables EMCY, with the default sizes
+[emcy]
+
 [identity]
 vendor_id = 1234
 product_code = 12004

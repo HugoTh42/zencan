@@ -35,6 +35,14 @@ pub enum SystemObjectKind {
     },
     Pdo,
     StorageCommand,
+    /// Error register (0x1001), live value of the EMCY producer
+    ErrorRegister,
+    /// Pre-defined error field (0x1003), the EMCY history
+    ErrorHistory,
+    /// COB-ID EMCY (0x1014)
+    EmcyCobId,
+    /// Inhibit time EMCY (0x1015)
+    EmcyInhibitTime,
     BootloaderInfo {
         application: bool,
         num_sections: usize,

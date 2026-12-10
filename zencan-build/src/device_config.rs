@@ -28,6 +28,12 @@
 //! [can]
 //! frame_format = "classic"
 //!
+//! # Enables the emergency (EMCY) producer. Omit the section to leave EMCY out of the node.
+//! [emcy]
+//! max_active_errors = 8
+//! history_size = 8
+//! inhibit_time = 0
+//!
 //! # Defines the number of PDOs the device will support, and their default configurations
 //! [pdos]
 //! num_rpdo = 4
@@ -66,6 +72,29 @@
 //! CAN FD has no remote frames, so every default PDO of a CAN FD node must set
 //! `rtr_disabled = true`.
 //!
+//! # Emergency messages (EMCY)
+//!
+//! A node reports internal errors with EMCY messages when the device config has an `[emcy]`
+//! section. The presence of the section, even an empty one, enables EMCY; without it nothing is
+//! generated for EMCY and the node pays no RAM or flash for it. The section has these keys, all
+//! optional:
+//!
+//! | Key                 | Default | Description |
+//! | ------------------- | ------- | ----------- |
+//! | `max_active_errors` | 8       | Size of the table of simultaneously active errors. At least 1. |
+//! | `history_size`      | 8       | Number of records kept for the error history (object 0x1003) and queued for transmission. From 1 to 254. |
+//! | `inhibit_time`      | 0       | Default value of the EMCY inhibit time (object 0x1015), in multiples of 100 us. |
+//!
+//! ```toml
+//! [emcy]
+//! max_active_errors = 4
+//! history_size = 4
+//! ```
+//!
+//! The generated module exports the type of the EMCY producer as `EmcyState`, and the
+//! application raises and clears errors through `get_od().node_state().emcy()`. See
+//! `zencan_node::emcy`.
+//!
 //! # Object Namespaces
 //!
 //! Application specific objects should be defined in the range 0x2000-0x4fff. Many objects will be
@@ -77,6 +106,17 @@
 //!
 //! A VAR object containing a u32 which identifies the device profile. This value is set by
 //! [DeviceConfig::device_type].
+//!
+//! ## 0x1001 - Error Register
+//!
+//! A VAR object containing a u8. It is always 0 unless the device config has an `[emcy]` section, in
+//! which case it holds the live error register, as reported in EMCY messages.
+//!
+//! ## 0x1003 - Pre-defined Error Field
+//!
+//! Only with an `[emcy]` section. An array of [`EmcyConfig::history_size`] u32 elements holding the
+//! error history, most recent first. Sub-object 0 is the number of records, and writing 0 to it
+//! clears the history.
 //!
 //! ## 0x1008 - Device Name
 //!
@@ -104,6 +144,16 @@
 //!
 //! To trigger a save, write a u32 with the
 //! [magic value](zencan_common::object_model::values::SAVE_CMD).
+//!
+//! ## 0x1014 - COB-ID EMCY
+//!
+//! Only with an `[emcy]` section. A VAR object of type u32, holding the COB-ID of the EMCY message.
+//! It defaults to 0x80 plus the node ID.
+//!
+//! ## 0x1015 - Inhibit Time EMCY
+//!
+//! Only with an `[emcy]` section. A VAR object of type u16, holding the minimum time between two
+//! EMCY messages in multiples of 100 us. It is set by [`EmcyConfig::inhibit_time`].
 //!
 //! ## 0x1017 - Heartbeat Producer Time
 //!
@@ -276,6 +326,92 @@ pub struct CanConfig {
     /// The frame format used by the node. Defaults to classic CAN.
     #[serde(default)]
     pub frame_format: FrameFormat,
+}
+
+fn default_max_active_errors() -> u8 {
+    8
+}
+fn default_history_size() -> u8 {
+    8
+}
+
+/// Configuration of the emergency (EMCY) producer
+///
+/// The presence of an `[emcy]` table in the device config enables EMCY, even if the table is empty.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "EmcyConfigSerializer")]
+pub struct EmcyConfig {
+    /// The size of the table of active errors: how many errors can be active at the same time
+    ///
+    /// Must be at least 1. Defaults to 8.
+    pub max_active_errors: u8,
+    /// The number of records kept in the error history (object 0x1003), which is also the depth of
+    /// the transmit queue of EMCY messages
+    ///
+    /// Must be between 1 and 254. Defaults to 8.
+    pub history_size: u8,
+    /// The default value of the EMCY inhibit time (object 0x1015), in multiples of 100 us
+    ///
+    /// Defaults to 0: no inhibit time.
+    pub inhibit_time: u16,
+}
+
+impl Default for EmcyConfig {
+    fn default() -> Self {
+        Self {
+            max_active_errors: default_max_active_errors(),
+            history_size: default_history_size(),
+            inhibit_time: 0,
+        }
+    }
+}
+
+impl EmcyConfig {
+    /// The largest allowed value of [`history_size`](Self::history_size)
+    pub const MAX_HISTORY_SIZE: u8 = 254;
+
+    /// Check that the sizes are in the supported range
+    ///
+    /// Returns a message describing the problem if they are not.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_active_errors < 1 {
+            return Err("[emcy] max_active_errors must be at least 1".to_string());
+        }
+        if !(1..=Self::MAX_HISTORY_SIZE).contains(&self.history_size) {
+            return Err(format!(
+                "[emcy] history_size must be between 1 and {}, got {}",
+                Self::MAX_HISTORY_SIZE,
+                self.history_size
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Private struct for deserializing the [emcy] section of device config TOML
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmcyConfigSerializer {
+    #[serde(default = "default_max_active_errors")]
+    max_active_errors: u8,
+    #[serde(default = "default_history_size")]
+    history_size: u8,
+    #[serde(default)]
+    inhibit_time: u16,
+}
+
+impl TryFrom<EmcyConfigSerializer> for EmcyConfig {
+    type Error = String;
+
+    fn try_from(value: EmcyConfigSerializer) -> Result<Self, Self::Error> {
+        let config = Self {
+            max_active_errors: value.max_active_errors,
+            history_size: value.history_size,
+            inhibit_time: value.inhibit_time,
+        };
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 /// Represents the configuration parameters for a single PDO
@@ -460,6 +596,13 @@ pub struct DeviceConfig {
     /// Configures the CAN interface, e.g. to select CAN FD
     #[serde(default)]
     pub can: CanConfig,
+
+    /// Enables the emergency (EMCY) producer and configures it
+    ///
+    /// EMCY is enabled by the presence of the `[emcy]` section, even if it is empty. When it is
+    /// absent, no EMCY support is generated.
+    #[serde(default)]
+    pub emcy: Option<EmcyConfig>,
 
     /// Configure PDO settings
     #[serde(default)]
@@ -726,7 +869,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::device_config::{DeviceConfig, LoadError};
+    use crate::device_config::{DeviceConfig, EmcyConfig, LoadError};
     use assertables::assert_contains;
     #[test]
     fn test_duplicate_objects_errors() {
@@ -802,5 +945,85 @@ mod tests {
             "Multiple definitions of sub index 1 on object 0x2000",
             err.to_string().as_str()
         );
+    }
+
+    const EMCY_BASE: &str = r#"
+        device_name = "test"
+        [identity]
+        vendor_id = 0
+        product_code = 1
+        revision_number = 2
+    "#;
+
+    fn load_with(extra: &str) -> Result<DeviceConfig, LoadError> {
+        DeviceConfig::load_from_str(&format!("{EMCY_BASE}\n{extra}"))
+    }
+
+    #[test]
+    fn test_emcy_absent_is_none() {
+        assert_eq!(load_with("").unwrap().emcy, None);
+    }
+
+    #[test]
+    fn test_emcy_empty_table_uses_defaults() {
+        let config = load_with("[emcy]").unwrap();
+        assert_eq!(
+            config.emcy,
+            Some(EmcyConfig {
+                max_active_errors: 8,
+                history_size: 8,
+                inhibit_time: 0
+            })
+        );
+        assert_eq!(config.emcy, Some(EmcyConfig::default()));
+    }
+
+    #[test]
+    fn test_emcy_explicit_values() {
+        let config =
+            load_with("[emcy]\nmax_active_errors = 3\nhistory_size = 254\ninhibit_time = 1000")
+                .unwrap();
+        assert_eq!(
+            config.emcy,
+            Some(EmcyConfig {
+                max_active_errors: 3,
+                history_size: 254,
+                inhibit_time: 1000
+            })
+        );
+        // A partial table keeps the defaults of the other keys
+        let config = load_with("[emcy]\nhistory_size = 1").unwrap();
+        assert_eq!(
+            config.emcy,
+            Some(EmcyConfig {
+                history_size: 1,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn test_emcy_unknown_key_rejected() {
+        let err = load_with("[emcy]\nhistory = 4").unwrap_err();
+        assert!(matches!(err, LoadError::TomlParsing { .. }));
+        assert_contains!(err.to_string().as_str(), "unknown field `history`");
+    }
+
+    #[test]
+    fn test_emcy_invalid_sizes_rejected() {
+        for (toml, message) in [
+            (
+                "max_active_errors = 0",
+                "max_active_errors must be at least 1",
+            ),
+            ("history_size = 0", "history_size must be between 1 and 254"),
+            (
+                "history_size = 255",
+                "history_size must be between 1 and 254",
+            ),
+        ] {
+            let err = load_with(&format!("[emcy]\n{toml}")).unwrap_err();
+            assert_contains!(err.to_string().as_str(), message);
+        }
     }
 }

@@ -28,4 +28,10 @@ fn main() {
         eprintln!("Error building node from example4_fd.toml: {}", e);
         std::process::exit(1);
     }
+    if let Err(e) =
+        zencan_build::build_node_from_device_config("EXAMPLE5", "device_configs/example5_emcy.toml")
+    {
+        eprintln!("Error building node from example5_emcy.toml: {}", e);
+        std::process::exit(1);
+    }
 }
