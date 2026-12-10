@@ -265,6 +265,15 @@ impl State {
 const COB_ID_NOT_VALID: u32 = 1 << 31;
 /// Bits 0..=10 of object 0x1014: the CAN-ID
 const COB_ID_CAN_ID_MASK: u32 = 0x7FF;
+
+/// Returns true for the CAN-IDs which CiA 301 reserves for other services (NMT, the default SDO
+/// channels, heartbeat, LSS, ...), and which a configurable COB-ID must not use
+fn is_restricted_can_id(can_id: u16) -> bool {
+    matches!(
+        can_id,
+        0..=0x7F | 0x101..=0x180 | 0x581..=0x5FF | 0x601..=0x67F | 0x6E0..=0x6FF | 0x701..=0x7FF
+    )
+}
 /// The bits a caller of `raise` may set in the error register. Bit 6 is reserved.
 const REGISTER_MASK: u8 = 0xBF;
 
@@ -542,7 +551,7 @@ impl<'a> Emcy<'a> {
             return Err(AbortCode::InvalidValue);
         }
         let can_id = (value & COB_ID_CAN_ID_MASK) as u16;
-        if can_id == 0 {
+        if is_restricted_can_id(can_id) {
             return Err(AbortCode::InvalidValue);
         }
         let valid = value & COB_ID_NOT_VALID == 0;
@@ -824,7 +833,8 @@ impl ObjectAccess for ErrorHistoryObject {
 /// must be 0. The default is `0x80 + node ID`, valid.
 ///
 /// A write is refused with [`AbortCode::InvalidValue`] if it sets one of the bits 11..=30, if the
-/// CAN-ID is 0, or if it changes the CAN-ID while the EMCY is valid and stays valid: the CAN-ID
+/// CAN-ID is one of the restricted CAN-IDs of CiA 301 (0x000..=0x07F, 0x101..=0x180,
+/// 0x581..=0x5FF, 0x601..=0x67F, 0x6E0..=0x6FF, 0x701..=0x7FF), or if it changes the CAN-ID while the EMCY is valid and stays valid: the CAN-ID
 /// may only be changed while bit 31 is set, or by the write which sets it. There is one exception,
 /// so that a stored value can be restored: after the object is reset to its default, the CAN-ID
 /// may be changed freely until the next call of [`Node::process`](crate::Node::process).
@@ -1389,6 +1399,18 @@ mod tests {
                 Err(AbortCode::InvalidValue)
             );
         }
+        // Restricted CAN-IDs: NMT, SYNC of no node, the default SDO channels, heartbeat, LSS...
+        for id in [
+            0x01, 0x7F, 0x101, 0x180, 0x581, 0x5FF, 0x601, 0x67F, 0x6E0, 0x6FF, 0x701, 0x705,
+            0x7E4, 0x7E5, 0x7FF,
+        ] {
+            assert_eq!(write_u32(&object, id), Err(AbortCode::InvalidValue));
+            assert_eq!(
+                write_u32(&object, 0x8000_0000 | id),
+                Err(AbortCode::InvalidValue)
+            );
+        }
+        assert_eq!(object.read_u32(0), Ok(0x85));
         // CAN-ID 0
         assert_eq!(write_u32(&object, 0), Err(AbortCode::InvalidValue));
         assert_eq!(
@@ -1396,7 +1418,7 @@ mod tests {
             Err(AbortCode::InvalidValue)
         );
         // Changing the CAN-ID of a valid EMCY
-        assert_eq!(write_u32(&object, 0x123), Err(AbortCode::InvalidValue));
+        assert_eq!(write_u32(&object, 0x223), Err(AbortCode::InvalidValue));
         assert_eq!(object.read_u32(0), Ok(0x85));
 
         // Writing the current value is fine
@@ -1405,18 +1427,18 @@ mod tests {
         assert!(!object.sub_info(0).unwrap().persist);
 
         // The ID may change in the write which disables the EMCY, and while it is disabled
-        assert_eq!(write_u32(&object, 0x8000_0123), Ok(()));
-        assert_eq!(object.read_u32(0), Ok(0x8000_0123));
+        assert_eq!(write_u32(&object, 0x8000_0223), Ok(()));
+        assert_eq!(object.read_u32(0), Ok(0x8000_0223));
         assert!(object.sub_info(0).unwrap().persist);
-        assert_eq!(write_u32(&object, 0x8000_0124), Ok(()));
-        assert_eq!(write_u32(&object, 0x7FF), Ok(()));
-        assert_eq!(object.read_u32(0), Ok(0x7FF));
+        assert_eq!(write_u32(&object, 0x8000_0224), Ok(()));
+        assert_eq!(write_u32(&object, 0x6DF), Ok(()));
+        assert_eq!(object.read_u32(0), Ok(0x6DF));
         assert!(object.sub_info(0).unwrap().persist);
         // But not once it is valid again
-        assert_eq!(write_u32(&object, 0x7FE), Err(AbortCode::InvalidValue));
+        assert_eq!(write_u32(&object, 0x6DE), Err(AbortCode::InvalidValue));
 
         // A disabled EMCY on the default ID is not the default value
-        assert_eq!(write_u32(&object, 0x8000_07FF), Ok(()));
+        assert_eq!(write_u32(&object, 0x8000_06DF), Ok(()));
         assert_eq!(write_u32(&object, 0x8000_0085), Ok(()));
         assert!(object.sub_info(0).unwrap().persist);
         assert_eq!(write_u32(&object, 0x85), Ok(()));
@@ -1427,12 +1449,12 @@ mod tests {
     fn test_cob_id_custom_id_is_used() {
         let emcy = make_running_emcy();
         let object = EmcyCobIdObject::new(emcy);
-        write_u32(&object, 0x8000_0123).unwrap();
-        write_u32(&object, 0x123).unwrap();
+        write_u32(&object, 0x8000_0223).unwrap();
+        write_u32(&object, 0x223).unwrap();
         emcy.raise(0x4001, 0, [7; 5]).unwrap();
         assert_eq!(
             process(emcy, 0),
-            [frame(0x123, [0x01, 0x40, 0x01, 7, 7, 7, 7, 7])]
+            [frame(0x223, [0x01, 0x40, 0x01, 7, 7, 7, 7, 7])]
         );
 
         // Back to the default
@@ -1474,18 +1496,18 @@ mod tests {
         let object = EmcyCobIdObject::new(emcy);
         // During an NMT reset, the object is reset and then a stored value is written back
         object.reset_object();
-        assert_eq!(write_u32(&object, 0x123), Ok(()));
-        assert_eq!(object.read_u32(0), Ok(0x123));
+        assert_eq!(write_u32(&object, 0x223), Ok(()));
+        assert_eq!(object.read_u32(0), Ok(0x223));
         // Once the node runs again, the usual rule applies
         process(emcy, 0);
-        assert_eq!(write_u32(&object, 0x124), Err(AbortCode::InvalidValue));
+        assert_eq!(write_u32(&object, 0x224), Err(AbortCode::InvalidValue));
 
         // The same goes for a value restored before the first process call
         let emcy = make_emcy::<4, 4>(0);
         let object = EmcyCobIdObject::new(emcy);
-        assert_eq!(write_u32(&object, 0x123), Ok(()));
+        assert_eq!(write_u32(&object, 0x223), Ok(()));
         emcy.raise(0x4001, 0, [0; 5]).unwrap();
-        assert_eq!(process(emcy, 0)[0].id(), CanId::Std(0x123));
+        assert_eq!(process(emcy, 0)[0].id(), CanId::Std(0x223));
     }
 
     #[test]

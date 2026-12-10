@@ -416,12 +416,18 @@ async fn test_fd_emcy_received_by_classic_listener() {
                 error_register: 0x05,
                 data: [5, 4, 3, 2, 1],
             },
-            listener.recv().await.unwrap()
+            tokio::time::timeout(std::time::Duration::from_millis(500), listener.recv())
+                .await
+                .expect("No EMCY message received")
+                .unwrap()
         );
 
         assert!(emcy.clear(emcy_code::VOLTAGE | 0x02));
         ctx.wait_for_process(2).await;
-        let reset = listener.recv().await.unwrap();
+        let reset = tokio::time::timeout(std::time::Duration::from_millis(500), listener.recv())
+            .await
+            .expect("No EMCY message received")
+            .unwrap();
         assert_eq!(FD_NODE_ID, reset.node);
         assert!(reset.is_error_reset());
         assert_eq!(0, reset.error_register);

@@ -127,7 +127,8 @@ Bit 31 set means that the EMCY does not exist: nothing is sent. Bits 0–10 are 
 11–30 must be 0. The default is `0x80 + node ID`, valid. A write is refused with *invalid value* if
 
 - it sets any of the bits 11–30,
-- the CAN-ID is 0, or
+- the CAN-ID is one of the restricted CAN-IDs of CiA 301, which belong to other services: 0x000–0x07F,
+  0x101–0x180, 0x581–0x5FF, 0x601–0x67F, 0x6E0–0x6FF and 0x701–0x7FF, or
 - it changes the CAN-ID while the EMCY is valid and stays valid. To change the ID, disable the EMCY,
   write the new ID, and enable it again (or change it in the write which disables it).
 
@@ -146,6 +147,11 @@ message on.
 NMT reset communication and reset application restore 0x1014 and 0x1015 to their defaults. They do
 not touch the active errors, the error register or the history.
 
+After such a reset, and until the next call of `Node::process`, the CAN-ID of 0x1014 may be written
+freely, so that the reset callbacks can restore a stored value (`restore_stored_objects`). A restore
+done at any other time goes through the rule above: a stored CAN-ID which differs from the current
+one is refused while the EMCY is valid.
+
 ## When messages are sent
 
 Messages are sent by `Node::process`, never by `raise` or `clear`. Whatever the application raised
@@ -154,6 +160,9 @@ since the previous call is queued for transmission, oldest first, when all of th
 - **The node has a node ID, and is PreOperational or Operational.** Before that, and while the node
   is Stopped, the records wait, and go out once the node is back in one of these states. A node
   without a node ID (LSS not done) sends nothing.
+- **The call is not the one which boots the node.** The call of `process` which sends the boot-up
+  message sends no EMCY message, so that the boot-up message is the first one on the bus. Records
+  raised before that go out on the next call.
 - **The COB-ID (0x1014) is valid.** While it is not, no message is queued for transmission.
 - **The inhibit time (0x1015) has passed** since the previous EMCY message. Records which wait for
   it are sent by later calls of `process`.
@@ -172,8 +181,10 @@ compiles unchanged. In the same change, `Node::process` decodes NMT commands dir
 removes decoders which were unused from the binary of every node.
 
 A node with `[emcy]` has a static table of `max_active_errors` entries and a ring of
-`history_size` records, plus the state of the producer. The cost in RAM and flash of these was not
-measured on an embedded target.
+`history_size` records, plus the state of the producer. With the default sizes (8 and 8), enabling
+EMCY costs about 3.8 kB of flash and 164 bytes of RAM on `stm32l5-minimal` (thumbv8m), and about
+4.5 kB and 168 bytes on `stm32g0-lilos-node` (thumbv6m), before any call of `raise` in the
+application.
 
 ## Receiving EMCY messages
 

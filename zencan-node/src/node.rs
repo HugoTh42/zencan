@@ -398,7 +398,8 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport> Node<'_, C, F, E> {
             self.reset_comm();
         }
 
-        if self.nmt_state() == NmtState::Bootup {
+        let booting = self.nmt_state() == NmtState::Bootup;
+        if booting {
             // Set state before calling boot_up, so the heartbeat state is correct
             self.enter_preoperational();
             self.boot_up();
@@ -487,8 +488,10 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport> Node<'_, C, F, E> {
         }
 
         // Send the EMCY messages of the errors raised or cleared by the application. Without EMCY
-        // support this is compiled out, arguments included.
-        if E::ENABLED {
+        // support this is compiled out, arguments included. Nothing is sent by the call which
+        // boots the node: the EMCY ID has a higher priority than the boot-up message, and would
+        // overtake it in the transmit queue.
+        if E::ENABLED && !booting {
             let mbox = self.mbox;
             let nmt_state = self.nmt_state();
             let sent = self
@@ -878,8 +881,8 @@ mod tests {
     fn test_node_sends_emcy() {
         let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
 
-        // An error raised before the node has booted is reported by the first process call, with
-        // the boot-up heartbeat. The transmit queue orders the frames by priority.
+        // An error raised before the node has booted is reported after the boot-up message, by the
+        // process call which follows the one which boots the node
         emcy.raise(
             emcy_code::TEMPERATURE | 0x01,
             error_register::TEMPERATURE,
@@ -888,16 +891,22 @@ mod tests {
         .unwrap();
         node.process(0);
         assert_eq!(NmtState::PreOperational, node.nmt_state());
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x705), &[0x7F]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+        node.process(100);
         let mut frames = Vec::new();
         while let Some(msg) = mbox.next_transmit_message() {
             frames.push(msg);
         }
         assert_eq!(
             frames,
-            [
-                CanMessage::new(CanId::Std(0x85), &[0x01, 0x40, 0x09, 1, 2, 3, 4, 5]),
-                CanMessage::new(CanId::Std(0x705), &[0x7F]),
-            ]
+            [CanMessage::new(
+                CanId::Std(0x85),
+                &[0x01, 0x40, 0x09, 1, 2, 3, 4, 5]
+            )]
         );
         match ZencanMessage::try_from(frames[0]).unwrap() {
             ZencanMessage::Emcy(msg) => assert_eq!(
@@ -986,8 +995,15 @@ mod tests {
         node.process(0);
         assert_eq!(mbox.next_transmit_message(), None);
 
-        // The node gets an ID: the EMCY goes out on the matching COB-ID, with the heartbeat
+        // The node gets an ID: it boots, and the EMCY goes out on the matching COB-ID on the call
+        // after the one which sends the boot-up message
         node.set_node_id(NodeId::new(9).unwrap());
+        node.process(1);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x709), &[0x7F]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
         node.process(1);
         assert_eq!(
             mbox.next_transmit_message(),
@@ -995,10 +1011,6 @@ mod tests {
                 CanId::Std(0x89),
                 &[0x00, 0x10, 0x01, 0, 0, 0, 0, 0]
             ))
-        );
-        assert_eq!(
-            mbox.next_transmit_message(),
-            Some(CanMessage::new(CanId::Std(0x709), &[0x7F]))
         );
         assert_eq!(mbox.next_transmit_message(), None);
 
@@ -1068,7 +1080,6 @@ mod tests {
         let _: &NoEmcy = state.emcy();
     }
 
-    /// Records the events a node reports, as an application's own callbacks type would
     /// Records the events a node reports, as an application's own callbacks type would
     #[derive(Default)]
     struct EventRecorder {

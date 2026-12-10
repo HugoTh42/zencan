@@ -558,8 +558,13 @@ async fn test_emcy_cob_id_object() {
             client.read_u32(EMCY_COB_ID, 0).await.unwrap()
         );
 
-        // Only the CAN-ID and bit 31 can be set: 11 bit IDs only
+        // Only the CAN-ID and bit 31 can be set: 11 bit IDs only. The CAN-IDs of other services
+        // (here the node's heartbeat and SDO server, and NMT) are refused, valid or not.
         for value in [
+            0x705,
+            0x605,
+            COB_ID_NOT_VALID | 0x705,
+            COB_ID_NOT_VALID,
             EMCY_ID as u32 | 1 << 11,
             EMCY_ID as u32 | 1 << 29,
             EMCY_ID as u32 | 1 << 30,
