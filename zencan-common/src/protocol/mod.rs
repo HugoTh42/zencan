@@ -1,6 +1,7 @@
 //! Protocol level definitions and parsing
 
 mod cob_id;
+mod emcy;
 mod errors;
 mod heartbeat;
 mod lss;
@@ -11,6 +12,7 @@ mod sync;
 mod zencan_message;
 
 pub use cob_id::*;
+pub use emcy::*;
 pub use errors::*;
 pub use heartbeat::*;
 pub use lss::*;
