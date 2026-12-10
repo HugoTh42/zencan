@@ -331,22 +331,17 @@ async fn test_fd_mapping_longer_than_frame_rejected() {
             .unwrap();
         client.write_u8(TPDO1_MAPPING, 0, 8).await.unwrap();
 
-        // Growing an active entry past the frame is refused
+        // Growing an active entry in place is not checked, but writing the count again is, and the
+        // count is kept
+        client
+            .write_u32(TPDO1_MAPPING, 8, (0x2003 << 16) | 72)
+            .await
+            .unwrap();
         assert_eq!(
-            SdoClientError::ServerAbort {
-                index: TPDO1_MAPPING,
-                sub: 8,
-                abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong),
-            },
-            client
-                .write_u32(TPDO1_MAPPING, 8, (0x2003 << 16) | 72)
-                .await
-                .unwrap_err()
+            too_long,
+            client.write_u8(TPDO1_MAPPING, 0, 8).await.unwrap_err()
         );
-        assert_eq!(
-            (0x2003 << 16) | 64,
-            client.read_u32(TPDO1_MAPPING, 8).await.unwrap()
-        );
+        assert_eq!(8, client.read_u8(TPDO1_MAPPING, 0).await.unwrap());
 
         // Two 8-byte entries: 16 bytes, more than a classic frame
         client.write_u8(TPDO1_MAPPING, 0, 2).await.unwrap();

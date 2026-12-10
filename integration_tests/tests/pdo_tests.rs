@@ -871,6 +871,23 @@ async fn test_mapping_longer_than_frame_rejected() {
         // The first two fill the frame exactly
         client.write_u8(0x1A00, 0, 2).await.unwrap();
         assert_eq!(2, client.read_u8(0x1A00, 0).await.unwrap());
+
+        // The same on an RPDO. RPDO0 maps 0x2000sub2 and 0x300Csub12 by default: 7 bytes. A third
+        // 4-byte entry makes 11, and the previous count is kept.
+        assert_eq!(2, client.read_u8(0x1600, 0).await.unwrap());
+        client
+            .write_u32(0x1600, 3, (0x2000 << 16) | (1 << 8) | 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            SdoClientError::ServerAbort {
+                index: 0x1600,
+                sub: 0,
+                abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong)
+            },
+            client.write_u8(0x1600, 0, 3).await.unwrap_err()
+        );
+        assert_eq!(2, client.read_u8(0x1600, 0).await.unwrap());
     };
 
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;

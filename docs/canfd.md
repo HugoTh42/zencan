@@ -98,9 +98,9 @@ mappings = [
 zencan-build rejects PDO defaults over 8 bytes in classic mode ("mappings exceed one CAN frame") or
 over 64 bytes in CAN FD mode, and rejects CAN FD PDO defaults that keep RTR enabled.
 
-Mappings written at runtime are checked against the same limit. Writing a mapping count (sub 0 of
-0x1600+ or 0x1A00+) whose entries exceed one frame, or rewriting an active entry so that they do,
-is refused with abort code 0x06040042 (`PdoTooLong`), in both formats.
+Mappings written at runtime are checked against the same limit when their count is written: a
+mapping count (sub 0 of 0x1600+ or 0x1A00+) whose entries exceed one frame is refused with abort
+code 0x06040042 (`PdoTooLong`), in both formats.
 
 ### 2. Use the generated frame type in the application
 
@@ -188,6 +188,10 @@ let manager = BusManager::new(ClassicAdapter::new(tx), ClassicAdapter::new(rx));
   frames, so a client must listen on a CAN FD capable socket (`open_socketcan_fd`).
 - **Bus compatibility.** CAN FD frames are protocol errors for controllers that only know classic
   CAN. Every node on the bus must be CAN FD capable, or at least CAN FD tolerant.
+- **Only the mapping count is checked.** A count is checked against the entries present when it is
+  written. Entries of an active mapping rewritten in place are not checked again: CiA 301 has
+  clients write a count of 0 before changing the entries, which zencan-client does. What exceeds
+  the frame is not transmitted.
 - **stm32l5-minimal runs its data phase at 1 Mbit/s.** Faster rates need transceiver delay
   compensation, which fdcan 0.2 does not configure.
 
