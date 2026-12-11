@@ -7,14 +7,30 @@ use zencan_node::{NodeFrame, NodeMbox};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+/// The mailbox of a node, whatever the number of mapping entries of its PDOs
+trait Mailbox<F>: Sync {
+    fn store_message(&self, frame: F) -> Result<(), F>;
+    fn next_transmit_message(&self) -> Option<F>;
+}
+
+impl<F: NodeFrame, const M: usize> Mailbox<F> for NodeMbox<F, M> {
+    fn store_message(&self, frame: F) -> Result<(), F> {
+        NodeMbox::store_message(self, frame)
+    }
+
+    fn next_transmit_message(&self) -> Option<F> {
+        NodeMbox::next_transmit_message(self)
+    }
+}
+
 /// A node attached to a [`SimBus`] carrying frames of type `F`
 #[derive(Clone, Copy)]
 enum SimNode<'a, F: NodeFrame> {
     /// A node exchanging the bus frame type
-    Native(&'a NodeMbox<F>),
+    Native(&'a dyn Mailbox<F>),
     /// A classic CAN node on the bus, as with a CAN FD tolerant controller: it only sees the frames
     /// which fit in 8 bytes, and its frames are carried in the bus frame type
-    Classic(&'a NodeMbox),
+    Classic(&'a dyn Mailbox<CanMessage>),
 }
 
 impl<F: NodeFrame> SimNode<'_, F> {
@@ -87,13 +103,15 @@ impl<'a, F: NodeFrame> SimBus<'a, F> {
         }
     }
 
-    pub fn add_node(&mut self, mbox: &'a NodeMbox<F>) {
+    /// Attach a node exchanging the bus frame type, whatever the number of mapping entries of its
+    /// PDOs
+    pub fn add_node<const M: usize>(&mut self, mbox: &'a NodeMbox<F, M>) {
         let mut mailboxes = self.mailboxes.lock().unwrap();
         mailboxes.push(SimNode::Native(mbox));
     }
 
     /// Attach a classic CAN node, e.g. to a CAN FD bus
-    pub fn add_classic_node(&mut self, mbox: &'a NodeMbox) {
+    pub fn add_classic_node<const M: usize>(&mut self, mbox: &'a NodeMbox<CanMessage, M>) {
         let mut mailboxes = self.mailboxes.lock().unwrap();
         mailboxes.push(SimNode::Classic(mbox));
     }

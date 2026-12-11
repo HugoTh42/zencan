@@ -7,7 +7,10 @@ use zencan_common::{
 };
 
 use crate::{
-    lss_slave::LssReceiver, node_frame::NodeFrame, pdo::Pdo, priority_queue::PriorityQueue,
+    lss_slave::LssReceiver,
+    node_frame::NodeFrame,
+    pdo::{Pdo, N_MAPPING_PARAMS},
+    priority_queue::PriorityQueue,
     sdo_server::SdoComms,
 };
 
@@ -37,10 +40,13 @@ impl<const N: usize, F: CanFrame> CanMessageQueue<F> for PriorityQueue<N, F> {
 /// classic CAN (the default) or [`CanFdMessage`](zencan_common::can::CanFdMessage) for CAN FD.
 /// Protocol messages which always fit in 8 bytes (NMT, SYNC, LSS, SDO, heartbeat) are converted to
 /// and from `F` at this boundary.
+///
+/// `M` is the number of mapping entries of the node's PDOs,
+/// [`N_MAPPING_PARAMS`](crate::pdo::N_MAPPING_PARAMS) by default.
 #[allow(missing_debug_implementations)]
-pub struct NodeMbox<F: NodeFrame = CanMessage> {
-    rx_pdos: &'static [Pdo<'static, F>],
-    tx_pdos: &'static [Pdo<'static, F>],
+pub struct NodeMbox<F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS> {
+    rx_pdos: &'static [Pdo<'static, F, M>],
+    tx_pdos: &'static [Pdo<'static, F, M>],
     /// ID used for transmitting SDO server responses
     sdo_tx_cob_id: AtomicCell<Option<CanId>>,
     /// ID used for receiving SDO server requests
@@ -55,14 +61,35 @@ pub struct NodeMbox<F: NodeFrame = CanMessage> {
 }
 
 impl<F: NodeFrame> NodeMbox<F> {
-    /// Create a new NodeMbox
+    /// Create a new NodeMbox for PDOs with the default number of mapping entries
+    ///
+    /// Use [`NodeMbox::new_generic`] for PDOs with another number of mapping entries. This
+    /// constructor only builds the default, so that the mapping count of a mailbox created without
+    /// PDOs, as in `NodeMbox::new(&[], &[], ..)`, does not have to be annotated.
     ///
     /// # Args
     ///
     /// - `rx_pdos`: A slice of Pdo objects for all of the receive PDOs
+    /// - `tx_pdos`: A slice of Pdo objects for all of the transmit PDOs
+    /// - `tx_queue`: The queue for the other messages to transmit
+    /// - `sdo_buffer`: The buffer of the SDO server
     pub const fn new(
         rx_pdos: &'static [Pdo<'static, F>],
         tx_pdos: &'static [Pdo<'static, F>],
+        tx_queue: &'static dyn CanMessageQueue<F>,
+        sdo_buffer: &'static mut [u8],
+    ) -> Self {
+        Self::new_generic(rx_pdos, tx_pdos, tx_queue, sdo_buffer)
+    }
+}
+
+impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
+    /// Create a new NodeMbox for PDOs with any number of mapping entries
+    ///
+    /// The arguments are those of [`NodeMbox::new`]. The generated code uses this constructor.
+    pub const fn new_generic(
+        rx_pdos: &'static [Pdo<'static, F, M>],
+        tx_pdos: &'static [Pdo<'static, F, M>],
         tx_queue: &'static dyn CanMessageQueue<F>,
         sdo_buffer: &'static mut [u8],
     ) -> Self {
@@ -145,10 +172,6 @@ impl<F: NodeFrame> NodeMbox<F> {
     /// If the message is recognized and handled, `Ok(())` is returned. Otherwise, the message is
     /// returned inside an Err.
     pub fn store_message(&self, msg: F) -> Result<(), F> {
-        F::mbox_store_message(self, msg)
-    }
-
-    pub(crate) fn store_message_impl(&self, msg: F) -> Result<(), F> {
         let id = msg.id();
         // NMT and SYNC frames padded by a CAN FD peer are accepted, as SDO and LSS frames are
         if id == NMT_CMD_ID {
@@ -202,10 +225,6 @@ impl<F: NodeFrame> NodeMbox<F> {
     /// - Other non-SDO messages (SYNC, LSS, NMT)
     /// - SDO server responses
     pub fn next_transmit_message(&self) -> Option<F> {
-        F::mbox_next_transmit_message(self)
-    }
-
-    pub(crate) fn next_transmit_message_impl(&self) -> Option<F> {
         for pdo in self.tx_pdos.iter() {
             if let Some(msg) = pdo.take_frame() {
                 return Some(msg);

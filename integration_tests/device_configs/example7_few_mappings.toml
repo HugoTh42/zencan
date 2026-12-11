@@ -1,0 +1,66 @@
+# A classic CAN node whose PDOs hold only 2 mapping entries, which saves RAM on every PDO
+device_name = "Example 7 few mappings"
+hardware_version = "v1.0.0"
+software_version = "v1.0.0"
+autostart = "disabled"
+
+[identity]
+vendor_id = 1234
+product_code = 12007
+revision_number = 1
+
+[pdos]
+num_rpdo = 2
+num_tpdo = 2
+# The default is 8
+max_mappings = 2
+
+# A full 8-byte TPDO, using both mapping entries
+[pdos.tpdo.0]
+enabled = true
+cob_id = 0x180
+add_node_id = true
+transmission_type = 254
+mappings = [
+    { index = 0x2000, sub = 1, size = 32 },
+    { index = 0x2000, sub = 2, size = 32 },
+]
+
+# A full 8-byte RPDO, using both mapping entries
+[pdos.rpdo.0]
+enabled = true
+cob_id = 0x200
+add_node_id = true
+transmission_type = 254
+mappings = [
+    { index = 0x2100, sub = 1, size = 32 },
+    { index = 0x2100, sub = 2, size = 32 },
+]
+
+[[objects]]
+index = 0x2000
+parameter_name = "TPDO values"
+object_type = "array"
+data_type = "uint32"
+access_type = "rw"
+array_size = 4
+default_value = [0, 0, 0, 0]
+pdo_mapping = "tpdo"
+
+[[objects]]
+index = 0x2001
+parameter_name = "TPDO u8"
+object_type = "var"
+data_type = "uint8"
+access_type = "rw"
+pdo_mapping = "tpdo"
+
+[[objects]]
+index = 0x2100
+parameter_name = "RPDO values"
+object_type = "array"
+data_type = "uint32"
+access_type = "rw"
+array_size = 4
+default_value = [0, 0, 0, 0]
+pdo_mapping = "rpdo"

@@ -20,6 +20,7 @@ Human-friendly documentation of releases and what's changed in them for the zenc
 
 - `NmtMaster` no longer overwrites a known node when a heartbeat arrives from a lower node ID. The
   shift that makes room in the sorted node list iterated over an empty range.
+- `SdoClient` no longer panics when configuring a PDO with 64 mappings, the maximum.
 
 ## v0.0.5 - 2026-09-04
 

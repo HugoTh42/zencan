@@ -32,6 +32,8 @@
 //! [pdos]
 //! num_rpdo = 4
 //! num_tpdo = 4
+//! # The maximum number of mapping entries per PDO: 1 to 64, 8 (the default) when absent
+//! max_mappings = 8
 //!
 //! # Configure the first TPDO to transmit object 0x2000sub1 on COB ID (0x200 + NODE_ID)
 //! [pdos.tpdo.0]
@@ -65,6 +67,18 @@
 //!
 //! CAN FD has no remote frames, so every default PDO of a CAN FD node must set
 //! `rtr_disabled = true`.
+//!
+//! # PDO mapping entries
+//!
+//! `max_mappings` in the `[pdos]` section sets how many mapping entries each PDO of the node can
+//! hold: 1 to 64, and 8 when absent. Mappings are byte-aligned, so 8 entries always fill a classic
+//! CAN frame. A CAN FD node which maps objects shorter than 8 bytes needs more entries to fill a
+//! 64-byte frame, up to 64 for one-byte objects. The PDO length is still limited by the frame: 8
+//! bytes in classic CAN and 64 bytes in CAN FD.
+//!
+//! Every PDO stores `max_mappings` entries, so the value trades RAM against flexibility; nodes
+//! which keep the default are unaffected. The generated module exports the value as
+//! `MAX_PDO_MAPPINGS`.
 //!
 //! # Object Namespaces
 //!
@@ -133,8 +147,8 @@
 //! One object for each RPDO supported by the node. This configures which sub objects the data in
 //! the PDO message maps to.
 //!
-//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through 9 specify a list of
-//! sub objects to map to.
+//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through `max_mappings` (see
+//! [DevicePdoConfig::max_mappings], 8 by default) specify a list of sub objects to map to.
 //!
 //! ## 0x1800 to 0x1800 + N - TPDO Communications Parameter
 //!
@@ -145,8 +159,8 @@
 //! One object for each TPDO supported by the node. This configures which sub objects the data in
 //! the PDO message maps to.
 //!
-//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through 9 specify a list of
-//! sub objects to map to.
+//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through `max_mappings` (see
+//! [DevicePdoConfig::max_mappings], 8 by default) specify a list of sub objects to map to.
 //!
 //! # Zencan Extensions
 //!
@@ -233,6 +247,26 @@ fn default_num_tpdo() -> u8 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_max_mappings() -> u8 {
+    DEFAULT_MAX_MAPPINGS
+}
+
+/// The default value of [`DevicePdoConfig::max_mappings`]
+const DEFAULT_MAX_MAPPINGS: u8 = 8;
+
+/// The values allowed for [`DevicePdoConfig::max_mappings`]
+///
+/// CiA 301 allows at most 0x40 mapping entries per PDO.
+pub(crate) const MAX_MAPPINGS_RANGE: core::ops::RangeInclusive<u8> = 1..=64;
+
+/// The message reported for a `max_mappings` value outside of [`MAX_MAPPINGS_RANGE`]
+pub(crate) fn invalid_max_mappings(value: u8) -> String {
+    format!(
+        "max_mappings is {value}, but must be between {} and {}",
+        MAX_MAPPINGS_RANGE.start(),
+        MAX_MAPPINGS_RANGE.end()
+    )
 }
 
 /// Options for Autostart config
@@ -328,6 +362,9 @@ struct DevicePdoConfigSerializer {
     #[serde(default = "default_num_tpdo")]
     /// The number of RX PDO slots available in the device. Defaults to 4.
     pub num_rpdo: u8,
+    /// The maximum number of mapping entries per PDO. Defaults to 8.
+    #[serde(default = "default_max_mappings")]
+    pub max_mappings: u8,
 
     /// Map of default configurations for individual TPDOs
     #[serde(default)]
@@ -336,14 +373,20 @@ struct DevicePdoConfigSerializer {
     pub rpdo: PdoDefaultConfigMapSerializer,
 }
 
-impl From<DevicePdoConfigSerializer> for DevicePdoConfig {
-    fn from(value: DevicePdoConfigSerializer) -> Self {
-        Self {
+impl TryFrom<DevicePdoConfigSerializer> for DevicePdoConfig {
+    type Error = String;
+
+    fn try_from(value: DevicePdoConfigSerializer) -> Result<Self, Self::Error> {
+        if !MAX_MAPPINGS_RANGE.contains(&value.max_mappings) {
+            return Err(invalid_max_mappings(value.max_mappings));
+        }
+        Ok(Self {
             num_tpdo: value.num_tpdo,
             num_rpdo: value.num_rpdo,
+            max_mappings: value.max_mappings,
             tpdo_defaults: value.tpdo.0,
             rpdo_defaults: value.rpdo.0,
-        }
+        })
     }
 }
 
@@ -357,6 +400,15 @@ pub struct DevicePdoConfig {
     pub num_tpdo: u8,
     /// The number of RX PDO slots available in the device. Defaults to 4.
     pub num_rpdo: u8,
+    /// The maximum number of mapping entries per PDO, for every PDO of the device. Defaults to 8.
+    ///
+    /// Must be between 1 and 64, the CiA 301 maximum. Mappings are byte-aligned, so 8 entries
+    /// always fill a classic CAN frame; a CAN FD node mapping objects shorter than 8 bytes needs
+    /// more entries to fill a 64-byte frame. Every PDO stores this many entries, so raising it
+    /// costs RAM on every PDO, and lowering it saves some.
+    ///
+    /// The generated module exports this value as `MAX_PDO_MAPPINGS`.
+    pub max_mappings: u8,
 
     /// Map of default configurations for individual TPDOs
     pub tpdo_defaults: HashMap<usize, PdoDefaultConfig>,
@@ -369,6 +421,7 @@ impl Default for DevicePdoConfig {
         Self {
             num_tpdo: default_num_tpdo(),
             num_rpdo: default_num_rpdo(),
+            max_mappings: default_max_mappings(),
             tpdo_defaults: HashMap::new(),
             rpdo_defaults: HashMap::new(),
         }
@@ -802,5 +855,46 @@ mod tests {
             "Multiple definitions of sub index 1 on object 0x2000",
             err.to_string().as_str()
         );
+    }
+
+    /// A minimal device config, with the given `[pdos]` section
+    fn config_with_pdos(pdos: &str) -> Result<DeviceConfig, LoadError> {
+        DeviceConfig::load_from_str(&format!(
+            "device_name = \"test\"\n[identity]\nvendor_id = 0\nproduct_code = 1\n\
+             revision_number = 2\n{pdos}\n"
+        ))
+    }
+
+    #[test]
+    fn test_max_mappings_defaults_to_8() {
+        // Without a [pdos] section, with an empty one, and with one setting other fields
+        assert_eq!(8, config_with_pdos("").unwrap().pdos.max_mappings);
+        assert_eq!(8, config_with_pdos("[pdos]").unwrap().pdos.max_mappings);
+        let config = config_with_pdos("[pdos]\nnum_rpdo = 2").unwrap();
+        assert_eq!(8, config.pdos.max_mappings);
+        assert_eq!(8, super::DevicePdoConfig::default().max_mappings);
+    }
+
+    #[test]
+    fn test_max_mappings_is_parsed() {
+        for value in [1, 2, 8, 16, 64] {
+            let config = config_with_pdos(&format!("[pdos]\nmax_mappings = {value}")).unwrap();
+            assert_eq!(value, config.pdos.max_mappings);
+        }
+    }
+
+    #[test]
+    fn test_max_mappings_out_of_range_is_rejected() {
+        for value in [0, 65, 255] {
+            let err = config_with_pdos(&format!("[pdos]\nmax_mappings = {value}")).unwrap_err();
+            assert!(matches!(err, LoadError::TomlParsing { .. }));
+            assert_contains!(
+                err.to_string(),
+                &format!("max_mappings is {value}, but must be between 1 and 64")
+            );
+        }
+        // Not a u8 at all
+        assert!(config_with_pdos("[pdos]\nmax_mappings = 256").is_err());
+        assert!(config_with_pdos("[pdos]\nmax_mappings = -1").is_err());
     }
 }

@@ -822,3 +822,133 @@ fn pdo_cob_id_add_node_id_during_autostart() {
     assert_eq!(rpdo.cob_id().raw(), 0x208);
     assert_eq!(tpdo.cob_id().raw(), 0x308);
 }
+
+/// A mapping longer than one classic frame is refused over SDO
+#[serial]
+#[tokio::test]
+async fn test_mapping_longer_than_frame_rejected() {
+    use object_dict1::*;
+    const NODE_ID: u8 = 1;
+
+    let od = get_od();
+    let mut bus = SimBus::new();
+    bus.add_node(od.node_mbox());
+    let mut node = Node::new(
+        NodeId::new(NODE_ID).unwrap(),
+        Callbacks::new(),
+        od.node_mbox(),
+        od.node_state(),
+        od,
+    );
+    let mut client = get_sdo_client(&mut bus, NODE_ID);
+
+    let test_task = move |_ctx: TestContext| async move {
+        // Three 32-bit entries: 12 bytes
+        client.write_u8(0x1A00, 0, 0).await.unwrap();
+        client
+            .write_u32(0x1A00, 1, (0x2000 << 16) | (1 << 8) | 32)
+            .await
+            .unwrap();
+        client
+            .write_u32(0x1A00, 2, (0x2000 << 16) | (2 << 8) | 32)
+            .await
+            .unwrap();
+        client
+            .write_u32(0x1A00, 3, (0x2001 << 16) | (1 << 8) | 32)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            SdoClientError::ServerAbort {
+                index: 0x1A00,
+                sub: 0,
+                abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong)
+            },
+            client.write_u8(0x1A00, 0, 3).await.unwrap_err()
+        );
+        assert_eq!(0, client.read_u8(0x1A00, 0).await.unwrap());
+
+        // The first two fill the frame exactly
+        client.write_u8(0x1A00, 0, 2).await.unwrap();
+        assert_eq!(2, client.read_u8(0x1A00, 0).await.unwrap());
+
+        // The same on an RPDO. RPDO0 maps 0x2000sub2 and 0x300Csub12 by default: 7 bytes. A third
+        // 4-byte entry makes 11, and the previous count is kept.
+        assert_eq!(2, client.read_u8(0x1600, 0).await.unwrap());
+        client
+            .write_u32(0x1600, 3, (0x2000 << 16) | (1 << 8) | 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            SdoClientError::ServerAbort {
+                index: 0x1600,
+                sub: 0,
+                abort_code: RawAbortCode::Valid(AbortCode::PdoTooLong)
+            },
+            client.write_u8(0x1600, 0, 3).await.unwrap_err()
+        );
+        assert_eq!(2, client.read_u8(0x1600, 0).await.unwrap());
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}
+
+/// A mapping count may cover an entry which was never written, e.g. while a restore writes sub 0
+/// before the entries. Receiving that RPDO must not panic.
+#[serial]
+#[tokio::test]
+async fn test_rpdo_with_unset_entry() {
+    use object_dict1::*;
+    const NODE_ID: u8 = 1;
+
+    let od = get_od();
+    let mut bus = SimBus::new();
+    bus.add_node(od.node_mbox());
+    let mappings_seen = Arc::new(AtomicU8::new(0));
+    let mappings_seen_clone = mappings_seen.clone();
+    let mut rpdo_received = move |_slot: u8, mappings: &[MappingEntry<'_>]| {
+        mappings_seen_clone.store(mappings.len() as u8, Ordering::Relaxed);
+    };
+    let callbacks = Callbacks {
+        pdo_received: Some(&mut rpdo_received),
+        ..Default::default()
+    };
+    let mut node = Node::new(
+        NodeId::new(NODE_ID).unwrap(),
+        callbacks,
+        od.node_mbox(),
+        od.node_state(),
+        od,
+    );
+    let mut client = get_sdo_client(&mut bus, NODE_ID);
+    let mut nmt = NmtMaster::new(bus.new_sender(), bus.new_receiver());
+    let mut sender = bus.new_sender();
+
+    let test_task = move |mut ctx: TestContext| async move {
+        // RPDO0 maps 0x2000sub2 and 0x300Csub12 by default; entry 3 was never written
+        client.write_u8(0x1600, 0, 3).await.unwrap();
+        assert_eq!(0, client.read_u32(0x1600, 3).await.unwrap());
+
+        nmt.nmt_start(0).await.unwrap();
+        ctx.wait_for_process(1).await;
+
+        let mut data = [0u8; 7];
+        data[0..4].copy_from_slice(&500u32.to_le_bytes());
+        data[4..7].copy_from_slice(&u24::new(0x010203).to_le_bytes());
+        sender
+            .send(CanMessage::new(CanId::Std(0x300), &data))
+            .await
+            .unwrap();
+        ctx.wait_for_process(2).await;
+
+        // The set entries are stored, and passed to the callback
+        assert_eq!(500, client.read_u32(0x2000, 2).await.unwrap());
+        assert_eq!(
+            u24::new(0x010203),
+            client.read_u24(0x300C, 12).await.unwrap()
+        );
+        assert_eq!(2, mappings_seen.load(Ordering::Relaxed));
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}

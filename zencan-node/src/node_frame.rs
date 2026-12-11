@@ -3,10 +3,7 @@ use core::ops::Deref;
 
 use zencan_common::can::{CanFdMessage, CanFrame, CanMessage, CLASSIC_MAX_LEN, FD_MAX_LEN};
 
-use crate::{
-    pdo::{Pdo, PdoData},
-    NodeMbox,
-};
+use crate::NodeMbox;
 
 mod sealed {
     pub trait Sealed {}
@@ -14,9 +11,10 @@ mod sealed {
 
 /// A CAN frame type a node can run on: [`CanMessage`] (classic CAN) or [`CanFdMessage`] (CAN FD)
 ///
-/// This trait is sealed. Besides carrying the frame-dependent PDO storage type, it lets the frame
-/// dependent code of the mailbox and the PDOs be compiled inside this crate, once per frame type,
-/// rather than in the application crate.
+/// This trait is sealed: the node types are only built for these two frame types. It carries the
+/// frame-dependent PDO storage type and the conversion to the classic frames of the protocols which
+/// are the same in both formats. Its impls also make this crate compile the receive path of the
+/// mailbox, once per frame type, for the default number of PDO mapping entries.
 pub trait NodeFrame: CanFrame + TryFrom<CanMessage> + sealed::Sealed + 'static {
     /// Storage for the payload of one buffered PDO, with room for [`CanFrame::MAX_LEN`] bytes
     ///
@@ -28,17 +26,17 @@ pub trait NodeFrame: CanFrame + TryFrom<CanMessage> + sealed::Sealed + 'static {
     #[doc(hidden)]
     fn into_classic(self) -> CanMessage;
 
+    /// Never called: it makes this crate compile [`NodeMbox::store_message`] for the default number
+    /// of PDO mapping entries
+    ///
+    /// `NodeMbox` is generic over the number of mapping entries, so its code is otherwise compiled
+    /// in the application crate. An application built with shared generics, which is the case at
+    /// opt-level "s" and "z", links the copy compiled here instead. With LTO, as on the embedded
+    /// examples, there is no separate copy either way, and the effect is only on inlining decisions:
+    /// measured there, it saves a few tens of bytes of flash, and 8 bytes of stack in the CAN
+    /// interrupt handler of one of them. Nothing depends on it.
     #[doc(hidden)]
     fn mbox_store_message(mbox: &NodeMbox<Self>, msg: Self) -> Result<(), Self>;
-
-    #[doc(hidden)]
-    fn mbox_next_transmit_message(mbox: &NodeMbox<Self>) -> Option<Self>;
-
-    #[doc(hidden)]
-    fn pdo_data_default<'a>() -> PdoData<'a, Self>;
-
-    #[doc(hidden)]
-    fn pdo_init_defaults<'a>(pdo: &'a Pdo<'a, Self>);
 }
 
 /// A fixed capacity byte buffer holding the payload of one PDO
@@ -121,19 +119,7 @@ macro_rules! impl_node_frame {
             }
 
             fn mbox_store_message(mbox: &NodeMbox<Self>, msg: Self) -> Result<(), Self> {
-                mbox.store_message_impl(msg)
-            }
-
-            fn mbox_next_transmit_message(mbox: &NodeMbox<Self>) -> Option<Self> {
-                mbox.next_transmit_message_impl()
-            }
-
-            fn pdo_data_default<'a>() -> PdoData<'a, Self> {
-                PdoData::default_impl()
-            }
-
-            fn pdo_init_defaults<'a>(pdo: &'a Pdo<'a, Self>) {
-                pdo.init_defaults_impl()
+                mbox.store_message(msg)
             }
         }
     };

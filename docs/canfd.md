@@ -36,6 +36,9 @@ everywhere: `NodeMbox<F>`, `Node<C, F>`, `NodeState<F>`, `Pdo<F>`, `PdoData<F>`,
 and the transport traits `CanSender<F>`, `CanReceiver<F>`, `AsyncCanSender<F>` and
 `AsyncCanReceiver<F>`. Code written before CAN FD support compiles unchanged.
 
+The node, mailbox, node state and PDO types also take a const parameter `M`, the number of mapping
+entries per PDO, which defaults to `N_MAPPING_PARAMS` (8); see [Mapping entries](#mapping-entries).
+
 ### Why classic nodes pay nothing
 
 - **The two frame types are separate.** A type which is never instantiated costs no RAM and no
@@ -43,12 +46,14 @@ and the transport traits `CanSender<F>`, `CanReceiver<F>`, `AsyncCanSender<F>` a
 - **The switch is in the device config, not a Cargo feature.** Cargo features are unified across
   the dependency graph: one CAN FD node in a workspace would turn every node into a 64-byte one.
   The device config is per node, and already drives code generation.
-- **Frame-dependent mailbox and PDO code is compiled inside zencan-node.** Node types are bound by
-  the sealed `NodeFrame` trait, implemented for `CanMessage` and `CanFdMessage`. Its impls route
-  `NodeMbox::store_message`/`next_transmit_message`, `PdoData::default` and `Pdo::init_defaults`
-  to code monomorphized in zencan-node, so the application links precompiled code for them.
-  `Node::process`, generic over the callbacks as well, is compiled in the application crate and
-  marked `#[inline(never)]` so that it is not inlined into `main`.
+- **The mailbox receive path is compiled inside zencan-node, for the default mapping count.** Node
+  types are bound by the sealed `NodeFrame` trait, implemented for `CanMessage` and
+  `CanFdMessage`. Its impls make zencan-node compile `NodeMbox::store_message` once per frame type,
+  at the default `M` of 8, so an application which keeps the default and is built with shared
+  generics (opt-level "s" and "z") links that copy. Everything else, including `Node::process`
+  (which is also generic over the callbacks, and marked `#[inline(never)]` so that it is not
+  inlined into `main`), and `NodeMbox::store_message` itself for another `M`, is compiled in the
+  application crate.
 - **PDO buffers hold only the payload.** `PdoData::buffered_value` is an
   `Option<F::PdoPayload>`, i.e. a `PdoBuffer<8>` for classic and a `PdoBuffer<64>` for CAN FD, not a
   whole frame. The frame would repeat the COB-ID the PDO already stores.
@@ -78,8 +83,10 @@ esp-node, and grows by 56 bytes for stm32l5-minimal.
 frame_format = "fd"   # "classic" is the default when the section is absent
 ```
 
-PDOs may then map up to 64 bytes, still in at most 8 byte-aligned entries. CAN FD has no remote
-frames, so every default PDO must set `rtr_disabled = true`:
+PDOs may then map up to 64 bytes, in byte-aligned entries. A PDO holds 8 entries unless the device
+config says otherwise (see [Mapping entries](#mapping-entries)), which is enough for 64 bytes when
+the entries are 8 bytes long. CAN FD has no remote frames, so every default PDO must set
+`rtr_disabled = true`:
 
 ```toml
 [pdos.tpdo.0]
@@ -91,12 +98,51 @@ transmission_type = 254
 mappings = [
     { index = 0x2000, sub = 1, size = 64 },
     { index = 0x2000, sub = 2, size = 64 },
-    # ... up to 8 entries, 64 bytes in total
+    # ... up to max_mappings entries (8 by default), 64 bytes in total
 ]
 ```
 
 zencan-build rejects PDO defaults over 8 bytes in classic mode ("mappings exceed one CAN frame") or
 over 64 bytes in CAN FD mode, and rejects CAN FD PDO defaults that keep RTR enabled.
+
+Mappings written at runtime are checked against the same limit when their count is written: a
+mapping count (sub 0 of 0x1600+ or 0x1A00+) whose entries exceed one frame is refused with abort
+code 0x06040042 (`PdoTooLong`), in both formats. So is a count above `max_mappings`, and a sub index
+above `max_mappings` gives `NoSuchSubIndex`.
+
+### Mapping entries
+
+The number of mapping entries per PDO is set for the whole node, with `max_mappings` in the `[pdos]`
+section of the device config:
+
+```toml
+[pdos]
+num_rpdo = 1
+num_tpdo = 1
+max_mappings = 64     # 1 to 64, 8 when absent
+```
+
+- **Where the count comes from.** zencan-build reads `max_mappings`, rejects values outside 1 to 64
+  (the CiA 301 maximum), and builds the generated statics for it. The module exports it as
+  `MAX_PDO_MAPPINGS`, and the mapping objects 0x1600+ and 0x1A00+ declare that many sub objects
+  after sub 0. Application code does not name it: `Node::new` infers `M` from the mailbox and
+  state. The types default to `N_MAPPING_PARAMS` (8), and `MAX_MAPPING_PARAMS` (64) is the largest
+  value. `NodeMbox::new` builds a mailbox for the default; `NodeMbox::new_generic` takes any `M`.
+- **It bounds objects, not bytes.** The total mapped length is still limited to one frame, 8 bytes
+  in classic CAN and 64 in CAN FD. A classic PDO never needs more than 8 entries. A CAN FD PDO
+  needs 64 to carry 64 one-byte objects, and 8 are enough only for objects of 8 bytes.
+- **RAM.** Every PDO, RPDO and TPDO, stores `M` mapping cells of 12 bytes each (on 32-bit targets),
+  so going from 8 to 64 entries costs 672 bytes per PDO. Nodes which keep the default pay nothing,
+  and a node with 1 to 7 entries needs less than before.
+- **Stack.** With 64 entries, `Node::process` needs about 2 kB of stack in the worst case, during
+  the `pdo_received` callback path, where the active mappings are copied for the callback. For
+  `M` above 8, that copy is made out of line, so it is on the stack only during the callback. This
+  figure comes from the frame sizes in the disassembly, it was not measured on hardware.
+- **Changing `max_mappings` of a node with stored mappings.** Mapping objects are restored one sub
+  object at a time. Data stored by a firmware with a larger `max_mappings` does not fit a smaller
+  one: the stored count is refused, the entries which fit are restored, and the PDO runs with the
+  default count over the stored entries. Clear the stored configuration when lowering
+  `max_mappings`. Raising it is safe.
 
 ### 2. Use the generated frame type in the application
 
@@ -178,14 +224,15 @@ let manager = BusManager::new(ClassicAdapter::new(tx), ClassicAdapter::new(rx));
 
 ## Limits
 
-- **8 mapping entries per PDO** (`N_MAPPING_PARAMS`), byte-aligned only. With entries of up to 8
-  bytes, this fills a 64-byte frame. Raising the count would cost RAM on every PDO.
+- **Mappings are byte-aligned only**, and a PDO holds at most 64 entries (`MAX_MAPPING_PARAMS`).
 - **SDO stays CiA 301**, in 7-byte segments. A CAN FD node's SDO server answers in 8-byte CAN FD
   frames, so a client must listen on a CAN FD capable socket (`open_socketcan_fd`).
 - **Bus compatibility.** CAN FD frames are protocol errors for controllers that only know classic
   CAN. Every node on the bus must be CAN FD capable, or at least CAN FD tolerant.
-- **PDO mappings written over SDO at runtime** are not checked against the frame size. As before
-  CAN FD, mappings beyond the frame capacity are just not transmitted.
+- **Only the mapping count is checked.** A count is checked against the entries present when it is
+  written. Entries of an active mapping rewritten in place are not checked again: CiA 301 has
+  clients write a count of 0 before changing the entries, which zencan-client does. What exceeds
+  the frame is not transmitted.
 - **stm32l5-minimal runs its data phase at 1 Mbit/s.** Faster rates need transceiver delay
   compensation, which fdcan 0.2 does not configure.
 
@@ -235,10 +282,6 @@ deviations:
   broadcast addressing, and up to 56 data bytes per frame. That is a different protocol, with its
   own COB-IDs and state machines. It belongs beside `zencan-node/src/sdo_server/`, as a new server
   (and a new client), not as a modification of the CiA 301 one, which CAN FD nodes keep serving.
-- **Configurable mapping count.** `N_MAPPING_PARAMS` could become a const generic parameter
-  (default 8) driven by the device config, for PDOs of many small objects.
 - **Sub-byte PDO mapping.** Still unsupported (`pdo.rs` only accepts multiples of 8 bits).
 - **SRDO, LSS on CAN FD, DBC generation for CAN FD.**
 - **Transceiver delay compensation** in the fdcan-based examples, for data phases above 1 Mbit/s.
-- **Runtime PDO mapping validation**: reject a mapping count whose total exceeds the frame size
-  (abort code 0x06040042), for both formats.

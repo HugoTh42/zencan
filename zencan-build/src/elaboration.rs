@@ -223,10 +223,12 @@ fn mandatory_objects(config: &DeviceConfig) -> Vec<ObjectBuildSpec> {
 }
 
 /// Create PDO related object specifications
-fn pdo_objects(num_rpdo: usize, num_tpdo: usize) -> Vec<ObjectBuildSpec> {
+///
+/// Each mapping object declares `max_mappings` mapping entries, the number the node supports.
+fn pdo_objects(num_rpdo: usize, num_tpdo: usize, max_mappings: u8) -> Vec<ObjectBuildSpec> {
     let mut objects = Vec::new();
 
-    fn add_objects(objects: &mut Vec<ObjectBuildSpec>, i: usize, tx: bool) {
+    fn add_objects(objects: &mut Vec<ObjectBuildSpec>, i: usize, tx: bool, max_mappings: u8) {
         let pdo_type = if tx { "TPDO" } else { "RPDO" };
         let comm_index = if tx { 0x1800 } else { 0x1400 };
         let mapping_index = if tx { 0x1A00 } else { 0x1600 };
@@ -291,7 +293,7 @@ fn pdo_objects(num_rpdo: usize, num_tpdo: usize) -> Vec<ObjectBuildSpec> {
             },
         );
 
-        for sub in 1..65 {
+        for sub in 1..=max_mappings {
             mapping_subs.insert(
                 sub,
                 SubObjectBuildSpec {
@@ -318,10 +320,10 @@ fn pdo_objects(num_rpdo: usize, num_tpdo: usize) -> Vec<ObjectBuildSpec> {
         });
     }
     for i in 0..num_rpdo {
-        add_objects(&mut objects, i, false);
+        add_objects(&mut objects, i, false, max_mappings);
     }
     for i in 0..num_tpdo {
-        add_objects(&mut objects, i, true);
+        add_objects(&mut objects, i, true, max_mappings);
     }
     objects
 }
@@ -588,6 +590,7 @@ impl DeviceConfig {
         objects.extend(pdo_objects(
             self.pdos.num_rpdo as usize,
             self.pdos.num_tpdo as usize,
+            self.pdos.max_mappings,
         ));
         // Add user-defined objects
         for custom_obj in &self.objects {
@@ -612,5 +615,54 @@ impl DeviceConfig {
             ids.insert(obj.index, obj);
         }
         Ok(objects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        device_config::DeviceConfig,
+        object_build_spec::{ObjectBuildShape, ObjectBuildSpec},
+    };
+
+    fn elaborate(pdos: &str) -> Vec<ObjectBuildSpec> {
+        DeviceConfig::load_from_str(&format!(
+            "device_name = \"test\"\n[identity]\nvendor_id = 0\nproduct_code = 1\n\
+             revision_number = 2\n[pdos]\nnum_rpdo = 2\nnum_tpdo = 3\n{pdos}\n"
+        ))
+        .unwrap()
+        .elaborate()
+        .unwrap()
+    }
+
+    /// The sub indices of the mapping objects at 0x1600.. (RPDO) and 0x1A00.. (TPDO)
+    fn mapping_subs(objects: &[ObjectBuildSpec]) -> Vec<Vec<u8>> {
+        objects
+            .iter()
+            .filter(|o| (0x1600..0x1800).contains(&o.index) || (0x1A00..0x1C00).contains(&o.index))
+            .map(|o| match &o.shape {
+                ObjectBuildShape::Record(record) => record.subs.keys().copied().collect(),
+                _ => panic!("mapping objects are records"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mapping_objects_declare_max_mappings_entries() {
+        for (pdos, max_mappings) in [
+            ("", 8u8),
+            ("max_mappings = 1", 1),
+            ("max_mappings = 2", 2),
+            ("max_mappings = 64", 64),
+        ] {
+            let subs = mapping_subs(&elaborate(pdos));
+            // 2 RPDOs and 3 TPDOs
+            assert_eq!(5, subs.len());
+            // Sub 0, the count, then one sub per entry
+            let expected: Vec<u8> = (0..=max_mappings).collect();
+            for object_subs in subs {
+                assert_eq!(expected, object_subs);
+            }
+        }
     }
 }

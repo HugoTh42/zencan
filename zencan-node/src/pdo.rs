@@ -11,12 +11,17 @@
 //! The default PDO COB ID may be specified as an absolute value, or it may be offset by the node ID
 //! at runtime.
 //!
+//! Each PDO maps up to 8 objects by default ([`N_MAPPING_PARAMS`]). `max_mappings` sets another
+//! limit, from 1 to 64, for all the PDOs of the device.
+//!
 //! Example default PDO config:
 //!
 //! ```toml
 //! [pdos]
 //! num_rpdo = 4
 //! num_tpdo = 4
+//! # The maximum number of mapping entries per PDO. 8 is the default.
+//! max_mappings = 8
 //!
 //! # Enable TPDO1 to send on 0x200 + NODE_ID
 //! [pdos.tpdo.1]
@@ -55,14 +60,27 @@ use zencan_common::{
     AtomicCell,
 };
 
-/// Specifies the number of mapping parameters supported per PDO
+/// The default number of mapping parameters supported per PDO
 ///
-/// This bounds the number of mapped objects, not the PDO length: the mapped objects may span up to
+/// The number of mapping parameters is the const parameter `M` of [`PdoData`], [`Pdo`],
+/// [`PdoCommObject`], [`PdoMappingObject`], [`NodeMbox`](crate::NodeMbox),
+/// [`NodeState`](crate::NodeState) and [`Node`](crate::Node), which defaults to this value. A node
+/// selects another value, from 1 to [`MAX_MAPPING_PARAMS`], with `max_mappings` in the `[pdos]`
+/// section of its device config; the generated code exports it as `MAX_PDO_MAPPINGS`.
+///
+/// `M` bounds the number of mapped objects, not the PDO length: the mapped objects may span up to
 /// [`CanFrame::MAX_LEN`](zencan_common::can::CanFrame::MAX_LEN) bytes, i.e. 8 bytes in classic CAN
 /// and 64 bytes in CAN FD. As only byte-aligned mappings are supported, 8 entries are always enough
-/// to fill a classic frame, and 8 entries of up to 8 bytes fill a CAN FD frame. Every PDO stores
-/// this many entries, so raising it costs RAM on every PDO.
+/// to fill a classic frame, and 8 entries of up to 8 bytes fill a CAN FD frame. A CAN FD PDO made
+/// of smaller objects needs more entries to fill its frame. Every PDO stores `M` entries, so
+/// raising it costs RAM on every PDO.
 pub const N_MAPPING_PARAMS: usize = 8;
+
+/// The largest number of mapping parameters a PDO can be built for
+///
+/// This is the CiA 301 limit of 0x40 mapped objects, which fills a CAN FD frame with one-byte
+/// objects.
+pub const MAX_MAPPING_PARAMS: usize = 64;
 
 #[allow(missing_debug_implementations)]
 #[derive(Clone, Copy)]
@@ -216,9 +234,11 @@ impl<'a> PdoDefaults<'a> {
 
 /// Mutable PDO storage, constructed once and reset through its cells.
 ///
-/// `F` is the CAN frame type the PDO is exchanged in, [`CanMessage`] by default.
+/// `F` is the CAN frame type the PDO is exchanged in, [`CanMessage`] by default. `M` is the number
+/// of mapping entries the PDO can hold, [`N_MAPPING_PARAMS`] by default and at most
+/// [`MAX_MAPPING_PARAMS`]; the storage grows with it.
 #[allow(missing_debug_implementations)]
-pub struct PdoData<'a, F: NodeFrame = CanMessage> {
+pub struct PdoData<'a, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS> {
     /// Current node ID assignment; Unconfigured after default reset.
     node_id: AtomicCell<NodeId>,
     /// The COB-ID used to send or receive this PDO
@@ -250,27 +270,31 @@ pub struct PdoData<'a, F: NodeFrame = CanMessage> {
     /// The mapping parameters
     ///
     /// These specify which objects are mapped into the PDO
-    pub(crate) mapping_params: [AtomicCell<StoredMappingEntry<'a>>; N_MAPPING_PARAMS],
+    pub(crate) mapping_params: [AtomicCell<StoredMappingEntry<'a>>; M],
 }
 
 impl<'a> PdoData<'a> {
-    /// Construct disabled classic CAN PDO storage with no mappings or buffered frame.
+    /// Construct disabled classic CAN PDO storage with no mappings or buffered frame, for the
+    /// default number of mapping entries.
     ///
-    /// Use [`PdoData::default`] to construct storage for another frame type.
+    /// Use [`PdoData::default`] to construct storage for another frame type or another number of
+    /// mapping entries.
     pub fn new() -> Self {
         Self::default()
     }
 }
 
-impl<F: NodeFrame> Default for PdoData<'_, F> {
+impl<F: NodeFrame, const M: usize> Default for PdoData<'_, F, M> {
     /// Construct disabled PDO storage with no mappings or buffered frame.
     fn default() -> Self {
-        F::pdo_data_default()
+        Self::disabled()
     }
 }
 
-impl<F: NodeFrame> PdoData<'_, F> {
-    pub(crate) fn default_impl() -> Self {
+impl<F: NodeFrame, const M: usize> PdoData<'_, F, M> {
+    // Not written in `default` itself: measured on the embedded examples, the generated code then
+    // builds each PdoData on its stack and copies it, instead of clearing it in place
+    fn disabled() -> Self {
         let cob_id = AtomicCell::new(None);
         let node_id = AtomicCell::new(NodeId::Unconfigured);
         let valid = AtomicCell::new(false);
@@ -279,8 +303,7 @@ impl<F: NodeFrame> PdoData<'_, F> {
         let sync_counter = AtomicCell::new(0);
         let buffered_value = AtomicCell::new(None);
         let valid_maps = AtomicCell::new(0);
-        let mapping_params =
-            [const { AtomicCell::new(StoredMappingEntry::empty()) }; N_MAPPING_PARAMS];
+        let mapping_params = [const { AtomicCell::new(StoredMappingEntry::empty()) }; M];
         Self {
             node_id,
             cob_id,
@@ -294,11 +317,14 @@ impl<F: NodeFrame> PdoData<'_, F> {
         }
     }
 }
+
 /// Represents a single PDO state
 ///
-/// `F` is the CAN frame type the PDO is exchanged in, [`CanMessage`] by default.
+/// `F` is the CAN frame type the PDO is exchanged in, [`CanMessage`] by default. `M` is the number
+/// of mapping entries the PDO can hold, [`N_MAPPING_PARAMS`] by default. Both are those of the
+/// [`PdoData`] the PDO is created with.
 #[allow(missing_debug_implementations)]
-pub struct Pdo<'a, F: NodeFrame = CanMessage> {
+pub struct Pdo<'a, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS> {
     /// The object dictionary
     ///
     /// PDOs have to access other objects and use this to do so
@@ -306,19 +332,28 @@ pub struct Pdo<'a, F: NodeFrame = CanMessage> {
     /// Accessor for the node NMT state
     pub nmt_state: &'a dyn NmtStateAccess,
     /// The allocated storage for associated data
-    pub data: &'a PdoData<'a, F>,
+    pub data: &'a PdoData<'a, F, M>,
     /// The default data for the PDO
     pub defaults: &'a PdoDefaults<'a>,
 }
 
-impl<'a, F: NodeFrame> Pdo<'a, F> {
+impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
     /// Create a new PDO object
+    ///
+    /// The frame type and the number of mapping entries are those of `data`. Building a PDO for
+    /// more than [`MAX_MAPPING_PARAMS`] mapping entries, or for none, fails to compile.
     pub const fn new(
         od: &'a dyn ObjectLookup<'a>,
         nmt_state: &'a dyn NmtStateAccess,
-        data: &'a PdoData<'a, F>,
+        data: &'a PdoData<'a, F, M>,
         defaults: &'a PdoDefaults<'a>,
     ) -> Self {
+        const {
+            assert!(
+                M >= 1 && M <= MAX_MAPPING_PARAMS,
+                "a PDO holds between 1 and 64 mapping entries"
+            )
+        };
         Self {
             od,
             nmt_state,
@@ -512,7 +547,8 @@ impl<'a, F: NodeFrame> Pdo<'a, F> {
                 break;
             }
             if let Some(param) = param.load().try_get_valid_entry() {
-                // Mappings beyond the frame capacity are not sent
+                // The mapping is checked against the frame capacity when its count is written, but
+                // entries rewritten in place afterwards are not. What exceeds the frame is not sent.
                 let Some(dest) = payload.extend_zeroed(param.length as usize) else {
                     break;
                 };
@@ -528,6 +564,24 @@ impl<'a, F: NodeFrame> Pdo<'a, F> {
         // If there is an old value here which has not been sent yet, replace it with the latest
         // Data will be sent by mbox in message handling thread.
         self.data.buffered_value.store(Some(payload));
+    }
+
+    /// Return true if the first `count` mapping entries fit in one frame
+    ///
+    /// Unset entries count as 0 bytes.
+    // A single out-of-line copy, reading every entry in one critical section, keeps this small
+    #[inline(never)]
+    fn mapping_fits(&self, count: usize) -> bool {
+        count <= M
+            && critical_section::with(|cs| {
+                let mut len = 0usize;
+                for param in self.data.mapping_params.iter().take(count) {
+                    // At most M * 255, so this cannot wrap; wrapping_add spares an
+                    // overflow check in builds with overflow-checks enabled
+                    len = len.wrapping_add(param.borrow(cs).get().length as usize);
+                }
+                len <= F::MAX_LEN
+            })
     }
 
     /// Lookup a PDO mapped object and create a StoredMappingEntry if it is valid
@@ -567,13 +621,9 @@ impl<'a, F: NodeFrame> Pdo<'a, F> {
 
     /// Restore PDO defaults and clear the node ID to Unconfigured.
     pub fn init_defaults(&'a self) {
-        F::pdo_init_defaults(self)
-    }
-
-    pub(crate) fn init_defaults_impl(&'a self) {
-        let mut mappings = [StoredMappingEntry::empty(); N_MAPPING_PARAMS];
+        let mut mappings = [StoredMappingEntry::empty(); M];
         let mut bytes = 0usize;
-        let mut valid = self.defaults.mappings.len() <= N_MAPPING_PARAMS;
+        let mut valid = self.defaults.mappings.len() <= M;
         for (slot, raw) in mappings.iter_mut().zip(self.defaults.mappings) {
             match self.try_create_mapping_entry(PdoMapping::from_object_value(*raw)) {
                 Ok(entry) => {
@@ -600,9 +650,10 @@ impl<'a, F: NodeFrame> Pdo<'a, F> {
                 .set(self.defaults.transmission_type);
             self.data.sync_counter.borrow(cs).set(0);
             self.data.buffered_value.borrow(cs).set(None);
-            for (cell, entry) in self.data.mapping_params.iter().zip(mappings) {
+            // Iterating over `mappings` by value would hold a second copy of it on the stack
+            for (cell, entry) in self.data.mapping_params.iter().zip(&mappings) {
                 cell.borrow(cs).set(if valid {
-                    entry
+                    *entry
                 } else {
                     StoredMappingEntry::empty()
                 });
@@ -620,12 +671,12 @@ impl<'a, F: NodeFrame> Pdo<'a, F> {
     }
 }
 
-struct PdoCobSubObject<'a, F: NodeFrame> {
-    pdo: &'a Pdo<'a, F>,
+struct PdoCobSubObject<'a, F: NodeFrame, const M: usize> {
+    pdo: &'a Pdo<'a, F, M>,
 }
 
-impl<'a, F: NodeFrame> PdoCobSubObject<'a, F> {
-    pub const fn new(pdo: &'a Pdo<'a, F>) -> Self {
+impl<'a, F: NodeFrame, const M: usize> PdoCobSubObject<'a, F, M> {
+    pub const fn new(pdo: &'a Pdo<'a, F, M>) -> Self {
         Self { pdo }
     }
 
@@ -637,7 +688,7 @@ impl<'a, F: NodeFrame> PdoCobSubObject<'a, F> {
     }
 }
 
-impl<F: NodeFrame> SubObjectAccess for PdoCobSubObject<'_, F> {
+impl<F: NodeFrame, const M: usize> SubObjectAccess for PdoCobSubObject<'_, F, M> {
     fn read(&self, offset: usize, buf: &mut [u8]) -> Result<usize, AbortCode> {
         let value = critical_section::with(|cs| {
             let cob_id = self.pdo.cob_id_in(cs);
@@ -701,17 +752,17 @@ impl<F: NodeFrame> SubObjectAccess for PdoCobSubObject<'_, F> {
     }
 }
 
-struct PdoTransmissionTypeSubObject<'a, F: NodeFrame> {
-    pdo: &'a Pdo<'a, F>,
+struct PdoTransmissionTypeSubObject<'a, F: NodeFrame, const M: usize> {
+    pdo: &'a Pdo<'a, F, M>,
 }
 
-impl<'a, F: NodeFrame> PdoTransmissionTypeSubObject<'a, F> {
-    pub const fn new(pdo: &'a Pdo<'a, F>) -> Self {
+impl<'a, F: NodeFrame, const M: usize> PdoTransmissionTypeSubObject<'a, F, M> {
+    pub const fn new(pdo: &'a Pdo<'a, F, M>) -> Self {
         Self { pdo }
     }
 }
 
-impl<F: NodeFrame> SubObjectAccess for PdoTransmissionTypeSubObject<'_, F> {
+impl<F: NodeFrame, const M: usize> SubObjectAccess for PdoTransmissionTypeSubObject<'_, F, M> {
     fn read(&self, offset: usize, buf: &mut [u8]) -> Result<usize, AbortCode> {
         if offset > 1 {
             return Ok(0);
@@ -741,15 +792,17 @@ impl<F: NodeFrame> SubObjectAccess for PdoTransmissionTypeSubObject<'_, F> {
 }
 
 /// Implements a PDO communications config object for both RPDOs and TPDOs
+///
+/// `F` and `M` are the frame type and the number of mapping entries of the [`Pdo`] it configures.
 #[allow(missing_debug_implementations)]
-pub struct PdoCommObject<'a, F: NodeFrame = CanMessage> {
-    cob: PdoCobSubObject<'a, F>,
-    transmission_type: PdoTransmissionTypeSubObject<'a, F>,
+pub struct PdoCommObject<'a, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS> {
+    cob: PdoCobSubObject<'a, F, M>,
+    transmission_type: PdoTransmissionTypeSubObject<'a, F, M>,
 }
 
-impl<'a, F: NodeFrame> PdoCommObject<'a, F> {
+impl<'a, F: NodeFrame, const M: usize> PdoCommObject<'a, F, M> {
     /// Create a new PdoCommObject
-    pub const fn new(pdo: &'a Pdo<'a, F>) -> Self {
+    pub const fn new(pdo: &'a Pdo<'a, F, M>) -> Self {
         let cob = PdoCobSubObject::new(pdo);
         let transmission_type = PdoTransmissionTypeSubObject::new(pdo);
         Self {
@@ -759,7 +812,7 @@ impl<'a, F: NodeFrame> PdoCommObject<'a, F> {
     }
 }
 
-impl<F: NodeFrame> ProvidesSubObjects for PdoCommObject<'_, F> {
+impl<F: NodeFrame, const M: usize> ProvidesSubObjects for PdoCommObject<'_, F, M> {
     fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
         match sub {
             0 => Some((
@@ -786,19 +839,24 @@ impl<F: NodeFrame> ProvidesSubObjects for PdoCommObject<'_, F> {
 }
 
 /// Implements a PDO mapping config object for both TPDOs and RPDOs
+///
+/// `F` and `M` are the frame type and the number of mapping entries of the [`Pdo`] it configures.
+/// The object has sub 0, the number of active entries, and subs 1 to `M`, the entries. Writing a
+/// count above `M`, or one whose entries do not fit in one frame, is refused with
+/// [`AbortCode::PdoTooLong`].
 #[allow(missing_debug_implementations)]
-pub struct PdoMappingObject<'a, F: NodeFrame = CanMessage> {
-    pdo: &'a Pdo<'a, F>,
+pub struct PdoMappingObject<'a, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS> {
+    pdo: &'a Pdo<'a, F, M>,
 }
 
-impl<'a, F: NodeFrame> PdoMappingObject<'a, F> {
+impl<'a, F: NodeFrame, const M: usize> PdoMappingObject<'a, F, M> {
     /// Create a new PdoMappingObject
-    pub const fn new(pdo: &'a Pdo<'a, F>) -> Self {
+    pub const fn new(pdo: &'a Pdo<'a, F, M>) -> Self {
         Self { pdo }
     }
 }
 
-impl<F: NodeFrame> ObjectAccess for PdoMappingObject<'_, F> {
+impl<F: NodeFrame, const M: usize> ObjectAccess for PdoMappingObject<'_, F, M> {
     fn read(&self, sub: u8, offset: usize, buf: &mut [u8]) -> Result<usize, AbortCode> {
         if sub == 0 {
             if offset < 1 && !buf.is_empty() {
@@ -828,7 +886,7 @@ impl<F: NodeFrame> ObjectAccess for PdoMappingObject<'_, F> {
     fn read_size(&self, sub: u8) -> Result<usize, AbortCode> {
         if sub == 0 {
             Ok(1)
-        } else if sub <= N_MAPPING_PARAMS as u8 {
+        } else if sub <= M as u8 {
             Ok(4)
         } else {
             Err(AbortCode::NoSuchSubIndex)
@@ -843,7 +901,19 @@ impl<F: NodeFrame> ObjectAccess for PdoMappingObject<'_, F> {
             return Err(AbortCode::GeneralError);
         }
         if sub == 0 {
-            self.pdo.data.valid_maps.store(data[0]);
+            let &[count] = data else {
+                return Err(if data.is_empty() {
+                    AbortCode::DataTypeMismatchLengthLow
+                } else {
+                    AbortCode::DataTypeMismatchLengthHigh
+                });
+            };
+            // The active entries must fit in one frame. This checks the entries present now: entries
+            // rewritten in place later are not checked again.
+            if !self.pdo.mapping_fits(count as usize) {
+                return Err(AbortCode::PdoTooLong);
+            }
+            self.pdo.data.valid_maps.store(count);
             Ok(())
         } else if sub <= self.pdo.data.mapping_params.len() as u8 {
             if data.len() != 4 {
@@ -889,7 +959,9 @@ impl<F: NodeFrame> ObjectAccess for PdoMappingObject<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_dict::{ScalarFieldU16, ScalarFieldU32, ScalarFieldU64};
+    use crate::object_dict::{
+        ByteField, ODEntry, ScalarFieldU16, ScalarFieldU32, ScalarFieldU64, ScalarFieldU8,
+    };
     use zencan_common::can::{CanFdMessage, CanFrame};
 
     #[derive(Default)]
@@ -982,10 +1054,12 @@ mod tests {
         }
     }
 
-    /// Eight u64 objects at 0x2000..=0x2007 and one u16 object at 0x2100
+    /// Eight u64 objects at 0x2000..=0x2007, one u16 object at 0x2100 and one 16-byte object at
+    /// 0x2200
     struct WideOd {
         u64_objects: [&'static VarObject<ScalarFieldU64>; 8],
         u16_object: &'static VarObject<ScalarFieldU16>,
+        bytes_object: &'static VarObject<ByteField<16>>,
     }
 
     impl WideOd {
@@ -1001,6 +1075,10 @@ mod tests {
                     data_type: DataType::UInt16,
                     value: ScalarFieldU16::new(0xBEEF),
                 })),
+                bytes_object: Box::leak(Box::new(VarObject {
+                    data_type: DataType::OctetString(16),
+                    value: ByteField::new([0; 16]),
+                })),
             }))
         }
     }
@@ -1010,6 +1088,7 @@ mod tests {
             match index {
                 0x2000..=0x2007 => Some(self.u64_objects[(index - 0x2000) as usize]),
                 0x2100 => Some(self.u16_object),
+                0x2200 => Some(self.bytes_object),
                 _ => None,
             }
         }
@@ -1023,6 +1102,15 @@ mod tests {
         mappings: &'static [u32],
     ) -> &'static Pdo<'static, F> {
         let nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)));
+        wide_pdo_in(od, mappings, nmt_state)
+    }
+
+    /// Build a valid PDO for frame type `F`, which reads its NMT state from `nmt_state`
+    fn wide_pdo_in<F: NodeFrame>(
+        od: &'static WideOd,
+        mappings: &'static [u32],
+        nmt_state: &'static AtomicCell<NmtState>,
+    ) -> &'static Pdo<'static, F> {
         let data = Box::leak(Box::new(PdoData::<F>::default()));
         let defaults = Box::leak(Box::new(PdoDefaults::new(
             TPDO_COB_ID,
@@ -1154,5 +1242,542 @@ mod tests {
         let comm = PdoCommObject::new(fd);
         comm.write(1, &0x281u32.to_le_bytes()).unwrap();
         assert_eq!(RTR_DISABLED | 0x281, read_cob_id(fd));
+    }
+
+    /// Write mapping entry `sub` of `obj`
+    fn write_entry<F: NodeFrame>(
+        obj: &PdoMappingObject<'_, F>,
+        sub: u8,
+        value: u32,
+    ) -> Result<(), AbortCode> {
+        obj.write(sub, &value.to_le_bytes())
+    }
+
+    /// Read mapping entry `sub` of `obj`
+    fn read_entry<F: NodeFrame>(obj: &PdoMappingObject<'_, F>, sub: u8) -> u32 {
+        let mut buf = [0; 4];
+        obj.read(sub, 0, &mut buf).unwrap();
+        u32::from_le_bytes(buf)
+    }
+
+    /// Map `F::MAX_LEN` bytes, the last entry being the 16-byte object, and return the mapping
+    /// object and the number of entries
+    ///
+    /// Entries 1..n-1 map 8-byte objects, entry n maps 8 bytes of the 16-byte object. First the
+    /// last entry maps one byte more, which the sub 0 write refuses.
+    fn map_full_frame<F: NodeFrame>(
+        nmt_state: &'static AtomicCell<NmtState>,
+    ) -> (PdoMappingObject<'static, F>, &'static Pdo<'static, F>, u8) {
+        let od = WideOd::new();
+        let pdo = wide_pdo_in::<F>(od, &[], nmt_state);
+        let obj = PdoMappingObject::new(pdo);
+        let n = (F::MAX_LEN / 8) as u8;
+        for sub in 1..n {
+            write_entry(&obj, sub, mapping(0x2000 + sub as u16, 64)).unwrap();
+        }
+        // Entries are not checked against the frame when written
+        assert_eq!(Ok(()), write_entry(&obj, n, mapping(0x2200, 72)));
+        // One byte over the frame capacity
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[n]));
+        assert_eq!(0, pdo.data.valid_maps.load());
+        // Exactly the frame capacity
+        write_entry(&obj, n, mapping(0x2200, 64)).unwrap();
+        assert_eq!(Ok(()), obj.write(0, &[n]));
+        assert_eq!(n, pdo.data.valid_maps.load());
+        (obj, pdo, n)
+    }
+
+    fn check_mapping_count<F: NodeFrame>() {
+        let nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)));
+        let (obj, pdo, n) = map_full_frame::<F>(nmt_state);
+
+        // More entries than slots; the previous, non-zero count is kept
+        let too_many = N_MAPPING_PARAMS as u8 + 1;
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[too_many]));
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[u8::MAX]));
+        // Bad lengths, without panicking
+        assert_eq!(Err(AbortCode::DataTypeMismatchLengthLow), obj.write(0, &[]));
+        assert_eq!(
+            Err(AbortCode::DataTypeMismatchLengthHigh),
+            obj.write(0, &[1, 0])
+        );
+        assert_eq!(n, pdo.data.valid_maps.load());
+
+        // Fewer entries always fit
+        assert_eq!(Ok(()), obj.write(0, &[0]));
+        assert_eq!(0, pdo.data.valid_maps.load());
+
+        // The count is checked in Bootup too
+        nmt_state.store(NmtState::Bootup);
+        write_entry(&obj, n, mapping(0x2200, 72)).unwrap();
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[n]));
+        assert_eq!(0, pdo.data.valid_maps.load());
+    }
+
+    #[test]
+    fn test_classic_mapping_count_limited_to_frame() {
+        check_mapping_count::<CanMessage>();
+    }
+
+    #[test]
+    fn test_fd_mapping_count_limited_to_frame() {
+        check_mapping_count::<CanFdMessage>();
+    }
+
+    /// An entry of an active mapping rewritten in place is not checked against the frame; writing
+    /// the count again is, and transmission drops what exceeds the frame
+    fn check_entry_rewrite_not_checked<F: NodeFrame>() {
+        let nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)));
+        let (obj, pdo, n) = map_full_frame::<F>(nmt_state);
+
+        assert_eq!(Ok(()), write_entry(&obj, n, mapping(0x2200, 72)));
+        assert_eq!(mapping(0x2200, 72), read_entry(&obj, n));
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[n]));
+        assert_eq!(n, pdo.data.valid_maps.load());
+
+        pdo.send_pdo();
+        let frame = pdo.take_frame().unwrap();
+        assert_eq!(F::MAX_LEN - 8, frame.len());
+    }
+
+    #[test]
+    fn test_classic_entry_rewrite_not_checked() {
+        check_entry_rewrite_not_checked::<CanMessage>();
+    }
+
+    #[test]
+    fn test_fd_entry_rewrite_not_checked() {
+        check_entry_rewrite_not_checked::<CanFdMessage>();
+    }
+
+    #[test]
+    fn test_classic_mapping_count_sums_all_entries() {
+        let od = WideOd::new();
+        let pdo = wide_pdo::<CanMessage>(od, &[]);
+        let obj = PdoMappingObject::new(pdo);
+
+        // 4 + 2 + 2 bytes
+        write_entry(&obj, 1, mapping(0x2000, 32)).unwrap();
+        write_entry(&obj, 2, mapping(0x2001, 16)).unwrap();
+        write_entry(&obj, 3, mapping(0x2100, 16)).unwrap();
+        assert_eq!(Ok(()), obj.write(0, &[3]));
+
+        // 4 + 4 + 1 bytes: refused, and the previous count is kept
+        write_entry(&obj, 2, mapping(0x2001, 32)).unwrap();
+        write_entry(&obj, 3, mapping(0x2100, 8)).unwrap();
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[3]));
+        assert_eq!(3, pdo.data.valid_maps.load());
+        // The first two still fit
+        assert_eq!(Ok(()), obj.write(0, &[2]));
+    }
+
+    /// Put `obj` at 0x1A00 in an object table, as the persistence code sees it
+    fn od_table<F: NodeFrame>(obj: PdoMappingObject<'static, F>) -> &'static [ODEntry<'static>] {
+        Box::leak(Box::new([ODEntry {
+            index: 0x1A00,
+            object: Box::leak(Box::new(obj)),
+        }]))
+    }
+
+    /// Serialize the persisted objects of `table`
+    fn save(table: &'static [ODEntry<'static>]) -> Vec<u8> {
+        let mut data = Vec::new();
+        crate::persist::serialize(table, &mut |reader, size| {
+            data.resize(size, 0);
+            reader.read_exact(&mut data).unwrap();
+        });
+        data
+    }
+
+    fn check_restore_round_trip(state: NmtState) {
+        let nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)));
+        let od = WideOd::new();
+        let pdo = wide_pdo_in::<CanMessage>(od, &[], nmt_state);
+        let table = od_table(PdoMappingObject::new(pdo));
+        let obj = table[0].object;
+
+        // Save 6 + 2 bytes
+        obj.write(1, &mapping(0x2000, 48).to_le_bytes()).unwrap();
+        obj.write(2, &mapping(0x2100, 16).to_le_bytes()).unwrap();
+        obj.write(0, &[2]).unwrap();
+        let saved = save(table);
+
+        // Change to 4 + 4 bytes, the way a client does
+        obj.write(0, &[0]).unwrap();
+        obj.write(1, &mapping(0x2001, 32).to_le_bytes()).unwrap();
+        obj.write(2, &mapping(0x2002, 32).to_le_bytes()).unwrap();
+        obj.write(0, &[2]).unwrap();
+
+        // Restoring writes sub 0, then the entries one by one
+        nmt_state.store(state);
+        crate::restore_stored_objects(table, &saved);
+        assert_eq!(Ok(2), obj.read_u8(0));
+        assert_eq!(Ok(mapping(0x2000, 48)), obj.read_u32(1));
+        assert_eq!(Ok(mapping(0x2100, 16)), obj.read_u32(2));
+    }
+
+    #[test]
+    fn test_restore_round_trip_in_bootup() {
+        check_restore_round_trip(NmtState::Bootup);
+    }
+
+    #[test]
+    fn test_restore_round_trip_in_preoperational() {
+        check_restore_round_trip(NmtState::PreOperational);
+    }
+
+    /// Known remaining hole: a stored mapping whose entries exceed the frame, such as one saved by
+    /// firmware which did not check mappings, is restored as is
+    ///
+    /// The restore writes sub 0 first, while the entries it covers are still those present before:
+    /// the count is accepted, then the entries make the active mapping longer than the frame.
+    /// Transmission drops what exceeds the frame, as it did before mappings were checked.
+    #[test]
+    fn test_restore_of_oversized_mapping_is_not_caught() {
+        // Three 4-byte entries: 12 bytes, saved from a CAN FD PDO
+        let od = WideOd::new();
+        let fd_pdo = wide_pdo::<CanFdMessage>(od, &[]);
+        let fd_table = od_table(PdoMappingObject::new(fd_pdo));
+        for sub in 1..=3 {
+            fd_table[0]
+                .object
+                .write(sub, &mapping(0x2000 + sub as u16, 32).to_le_bytes())
+                .unwrap();
+        }
+        fd_table[0].object.write(0, &[3]).unwrap();
+        let saved = save(fd_table);
+
+        // Restored into a classic PDO whose defaults map 4 + 4 bytes
+        const DEFAULTS: [u32; 2] = [mapping(0x2004, 32), mapping(0x2005, 32)];
+        let nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::Bootup)));
+        let pdo = wide_pdo_in::<CanMessage>(od, &DEFAULTS, nmt_state);
+        assert_eq!(2, pdo.data.valid_maps.load());
+        let table = od_table(PdoMappingObject::new(pdo));
+        crate::restore_stored_objects(table, &saved);
+
+        assert_eq!(3, pdo.data.valid_maps.load());
+        for sub in 1..=3 {
+            assert_eq!(
+                Ok(mapping(0x2000 + sub as u16, 32)),
+                table[0].object.read_u32(sub)
+            );
+        }
+        // Only the first 8 bytes are sent
+        pdo.send_pdo();
+        let frame = pdo.take_frame().unwrap();
+        assert_eq!(&[2, 2, 2, 2, 3, 3, 3, 3], frame.data());
+    }
+
+    /// 64 one-byte objects at 0x3000..=0x303F; object `i` holds `i + 1`
+    struct ByteOd {
+        objects: [&'static VarObject<ScalarFieldU8>; 64],
+    }
+
+    impl ByteOd {
+        fn new() -> &'static Self {
+            Box::leak(Box::new(Self {
+                objects: core::array::from_fn(|i| {
+                    &*Box::leak(Box::new(VarObject {
+                        data_type: DataType::UInt8,
+                        value: ScalarFieldU8::new(i as u8 + 1),
+                    }))
+                }),
+            }))
+        }
+    }
+
+    impl ObjectLookup<'static> for ByteOd {
+        fn find_object(&self, index: u16) -> Option<&'static dyn ObjectAccess> {
+            match index {
+                0x3000..=0x303F => Some(self.objects[(index - 0x3000) as usize]),
+                _ => None,
+            }
+        }
+    }
+
+    /// One-byte mappings of the first `N` objects of a [`ByteOd`]
+    const fn byte_mappings<const N: usize>() -> [u32; N] {
+        let mut mappings = [0; N];
+        let mut i = 0;
+        while i < N {
+            mappings[i] = mapping(0x3000 + i as u16, 8);
+            i += 1;
+        }
+        mappings
+    }
+
+    /// Build a valid PDO for frame type `F` holding up to `M` mappings, with the given defaults
+    fn sized_pdo<F: NodeFrame, const M: usize>(
+        od: &'static dyn ObjectLookup<'static>,
+        mappings: &'static [u32],
+        nmt_state: &'static AtomicCell<NmtState>,
+    ) -> &'static Pdo<'static, F, M> {
+        let data = Box::leak(Box::new(PdoData::<F, M>::default()));
+        let defaults = Box::leak(Box::new(PdoDefaults::new(
+            TPDO_COB_ID,
+            false,
+            false,
+            true,
+            true,
+            254,
+            mappings,
+        )));
+        let pdo = Box::leak(Box::new(Pdo::new(od, nmt_state, data, defaults)));
+        pdo.init_defaults();
+        pdo
+    }
+
+    /// Write mapping entry `sub` of the mapping object `obj`, whatever its number of entries
+    fn write_mapping(obj: &dyn ObjectAccess, sub: u8, value: u32) -> Result<(), AbortCode> {
+        obj.write(sub, &value.to_le_bytes())
+    }
+
+    /// Read mapping entry `sub` of the mapping object `obj`, whatever its number of entries
+    fn read_mapping(obj: &dyn ObjectAccess, sub: u8) -> u32 {
+        let mut buf = [0; 4];
+        obj.read(sub, 0, &mut buf).unwrap();
+        u32::from_le_bytes(buf)
+    }
+
+    /// Put `object` at 0x1A00 in an object table, as the persistence code sees it
+    fn od_table_of(object: &'static dyn ObjectAccess) -> &'static [ODEntry<'static>] {
+        Box::leak(Box::new([ODEntry {
+            index: 0x1A00,
+            object,
+        }]))
+    }
+
+    fn preoperational() -> &'static AtomicCell<NmtState> {
+        Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)))
+    }
+
+    #[test]
+    fn test_default_mapping_count_is_the_default_parameter() {
+        use core::mem::{align_of, size_of};
+
+        assert_eq!(8, N_MAPPING_PARAMS);
+        // Naming the default explicitly names the same type
+        let data: PdoData<'static, CanMessage, 8> = PdoData::new();
+        let _: &PdoData<'static> = &data;
+        assert_eq!(
+            size_of::<PdoData<CanMessage>>(),
+            size_of::<PdoData<CanMessage, 8>>()
+        );
+        assert_eq!(
+            size_of::<PdoData<CanFdMessage>>(),
+            size_of::<PdoData<CanFdMessage, 8>>()
+        );
+        assert_eq!(
+            size_of::<Pdo<CanMessage>>(),
+            size_of::<Pdo<CanMessage, 64>>()
+        );
+
+        // Each mapping entry costs one cell, whatever the frame type
+        let entry = size_of::<AtomicCell<StoredMappingEntry>>();
+        assert_eq!(
+            size_of::<PdoData<CanMessage>>() - 4 * entry,
+            size_of::<PdoData<CanMessage, 4>>()
+        );
+        assert_eq!(
+            size_of::<PdoData<CanFdMessage>>() + 56 * entry,
+            size_of::<PdoData<CanFdMessage, 64>>()
+        );
+        assert_eq!(
+            align_of::<PdoData<CanMessage>>(),
+            align_of::<PdoData<CanMessage, 4>>()
+        );
+    }
+
+    #[test]
+    fn test_fd_pdo_with_64_mappings_fills_a_frame() {
+        const MAPPINGS: [u32; 64] = byte_mappings();
+        let od = ByteOd::new();
+        let pdo = sized_pdo::<CanFdMessage, 64>(od, &MAPPINGS, preoperational());
+        assert!(pdo.valid());
+        assert_eq!(64, pdo.data.valid_maps.load());
+
+        // Transmit: one byte per object
+        pdo.send_pdo();
+        let frame = pdo.take_frame().unwrap();
+        assert_eq!(CanId::Std(TPDO_COB_ID as u16), frame.id());
+        assert_eq!(64, frame.len());
+        let expected: Vec<u8> = (1..=64).collect();
+        assert_eq!(expected.as_slice(), frame.data());
+
+        // Receive: every object gets its byte
+        let data: Vec<u8> = (0..64).map(|i| 200 - i).collect();
+        let frame = CanFdMessage::new(CanId::Std(TPDO_COB_ID as u16), &data);
+        assert!(pdo.receive_frame(&frame));
+        let payload = pdo.data.buffered_value.take().unwrap();
+        pdo.store_pdo_data(&payload);
+        for (i, object) in od.objects.iter().enumerate() {
+            assert_eq!(200 - i as u8, object.value.load());
+        }
+
+        // The mapping object exposes all 64 entries
+        let obj = PdoMappingObject::new(pdo);
+        assert_eq!(Ok(64), obj.read_u8(0));
+        assert_eq!(mapping(0x303F, 8), read_mapping(&obj, 64));
+        assert_eq!(Ok(4), obj.read_size(64));
+        assert!(obj.sub_info(64).is_ok());
+        assert_eq!(Err(AbortCode::NoSuchSubIndex), obj.sub_info(65).map(|_| ()));
+    }
+
+    #[test]
+    fn test_fd_mapping_of_64_entries_written_at_runtime() {
+        let od = ByteOd::new();
+        let pdo = sized_pdo::<CanFdMessage, 64>(od, &[], preoperational());
+        let obj = PdoMappingObject::new(pdo);
+        for sub in 1..=64u8 {
+            write_mapping(&obj, sub, mapping(0x3000 + (64 - sub) as u16, 8)).unwrap();
+        }
+        assert_eq!(Ok(()), obj.write(0, &[64]));
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[65]));
+        assert_eq!(
+            Err(AbortCode::NoSuchSubIndex),
+            write_mapping(&obj, 65, mapping(0x3000, 8))
+        );
+        assert_eq!(64, pdo.data.valid_maps.load());
+
+        pdo.send_pdo();
+        let frame = pdo.take_frame().unwrap();
+        let expected: Vec<u8> = (1..=64).rev().collect();
+        assert_eq!(expected.as_slice(), frame.data());
+
+        // One two-byte entry among 64 exceeds the frame
+        obj.write(0, &[0]).unwrap();
+        let wide_od = WideOd::new();
+        let wide = sized_pdo::<CanFdMessage, 64>(wide_od, &[], preoperational());
+        let wide_obj = PdoMappingObject::new(wide);
+        for sub in 1..=64u8 {
+            write_mapping(&wide_obj, sub, mapping(0x2100, 8)).unwrap();
+        }
+        assert_eq!(Ok(()), wide_obj.write(0, &[64]));
+        write_mapping(&wide_obj, 64, mapping(0x2100, 16)).unwrap();
+        assert_eq!(Err(AbortCode::PdoTooLong), wide_obj.write(0, &[64]));
+        assert_eq!(Ok(()), wide_obj.write(0, &[63]));
+    }
+
+    #[test]
+    fn test_classic_pdo_with_4_mappings() {
+        let od = ByteOd::new();
+        let pdo = sized_pdo::<CanMessage, 4>(od, &[], preoperational());
+        let obj = PdoMappingObject::new(pdo);
+
+        // Subs 1 to 4 exist, sub 5 does not
+        for sub in 1..=4u8 {
+            assert_eq!(
+                Ok(()),
+                write_mapping(&obj, sub, mapping(0x3000 + sub as u16, 8))
+            );
+            assert_eq!(mapping(0x3000 + sub as u16, 8), read_mapping(&obj, sub));
+            assert_eq!(Ok(4), obj.read_size(sub));
+            assert!(obj.sub_info(sub).is_ok());
+        }
+        assert_eq!(
+            Err(AbortCode::NoSuchSubIndex),
+            write_mapping(&obj, 5, mapping(0x3005, 8))
+        );
+        let mut buf = [0; 4];
+        assert_eq!(Err(AbortCode::NoSuchSubIndex), obj.read(5, 0, &mut buf));
+        assert_eq!(Err(AbortCode::NoSuchSubIndex), obj.read_size(5));
+        assert_eq!(Err(AbortCode::NoSuchSubIndex), obj.sub_info(5).map(|_| ()));
+
+        // The count is limited to the 4 entries
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[5]));
+        assert_eq!(0, pdo.data.valid_maps.load());
+        assert_eq!(Ok(()), obj.write(0, &[4]));
+
+        pdo.send_pdo();
+        assert_eq!(&[2, 3, 4, 5], pdo.take_frame().unwrap().data());
+    }
+
+    #[test]
+    fn test_defaults_with_more_mappings_than_entries_are_rejected() {
+        const FOUR: [u32; 4] = byte_mappings();
+        const FIVE: [u32; 5] = byte_mappings();
+        let od = ByteOd::new();
+
+        let pdo = sized_pdo::<CanMessage, 4>(od, &FOUR, preoperational());
+        assert!(pdo.valid());
+        assert_eq!(4, pdo.data.valid_maps.load());
+
+        // Five bytes fit the frame, but not the 4 entries
+        let pdo = sized_pdo::<CanMessage, 4>(od, &FIVE, preoperational());
+        assert!(!pdo.valid());
+        assert_eq!(0, pdo.data.valid_maps.load());
+        let obj = PdoMappingObject::new(pdo);
+        for sub in 1..=4 {
+            assert_eq!(0, read_mapping(&obj, sub));
+        }
+    }
+
+    #[test]
+    fn test_classic_pdo_with_16_mappings_is_limited_to_8_bytes() {
+        const EIGHT: [u32; 8] = byte_mappings();
+        const NINE: [u32; 9] = byte_mappings();
+        let od = ByteOd::new();
+
+        // Defaults: 8 one-byte entries fill the frame, 9 exceed it
+        let pdo = sized_pdo::<CanMessage, 16>(od, &EIGHT, preoperational());
+        assert!(pdo.valid());
+        pdo.send_pdo();
+        assert_eq!(&[1, 2, 3, 4, 5, 6, 7, 8], pdo.take_frame().unwrap().data());
+        let pdo = sized_pdo::<CanMessage, 16>(od, &NINE, preoperational());
+        assert!(!pdo.valid());
+        assert_eq!(0, pdo.data.valid_maps.load());
+
+        // At runtime: all 16 entries can be written, but only 8 bytes can be active
+        let pdo = sized_pdo::<CanMessage, 16>(od, &[], preoperational());
+        let obj = PdoMappingObject::new(pdo);
+        for sub in 1..=16u8 {
+            write_mapping(&obj, sub, mapping(0x3000 + sub as u16, 8)).unwrap();
+        }
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[16]));
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[9]));
+        assert_eq!(Ok(()), obj.write(0, &[8]));
+        assert_eq!(Err(AbortCode::PdoTooLong), obj.write(0, &[17]));
+        assert_eq!(8, pdo.data.valid_maps.load());
+    }
+
+    #[test]
+    fn test_restore_round_trip_of_64_mappings() {
+        let nmt_state = preoperational();
+        let od = ByteOd::new();
+        let pdo = sized_pdo::<CanFdMessage, 64>(od, &[], nmt_state);
+        let table = od_table_of(Box::leak(Box::new(PdoMappingObject::new(pdo))));
+        let obj = table[0].object;
+
+        // Save 64 one-byte entries
+        for sub in 1..=64u8 {
+            obj.write(sub, &mapping(0x3000 + (sub - 1) as u16, 8).to_le_bytes())
+                .unwrap();
+        }
+        obj.write(0, &[64]).unwrap();
+        let saved = save(table);
+        // Sub 0, then 64 entries, each with a 6-byte header
+        assert_eq!(7 + 64 * 10, saved.len());
+
+        // Change to 12 entries in another order, the way a client does
+        obj.write(0, &[0]).unwrap();
+        for sub in 1..=12u8 {
+            obj.write(sub, &mapping(0x3000 + (40 - sub) as u16, 8).to_le_bytes())
+                .unwrap();
+        }
+        obj.write(0, &[12]).unwrap();
+        // A mapping with more than 8 entries, but not all of them, is saved up to its count
+        assert_eq!(7 + 12 * 10, save(table).len());
+
+        nmt_state.store(NmtState::Bootup);
+        crate::restore_stored_objects(table, &saved);
+        assert_eq!(Ok(64), obj.read_u8(0));
+        for sub in 1..=64u8 {
+            assert_eq!(Ok(mapping(0x3000 + (sub - 1) as u16, 8)), obj.read_u32(sub));
+        }
+        nmt_state.store(NmtState::PreOperational);
+        pdo.set_valid(true);
+        pdo.send_pdo();
+        let expected: Vec<u8> = (1..=64).collect();
+        assert_eq!(expected.as_slice(), pdo.take_frame().unwrap().data());
     }
 }
