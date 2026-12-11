@@ -8,6 +8,8 @@ use crate::can::CanId;
 pub const NMT_CMD_ID: CanId = CanId::Std(0);
 /// The COB ID used for sending SYNC commands
 pub const SYNC_ID: CanId = CanId::Std(0x80);
+/// The default base ID for EMCY messages (producer node ID is added)
+pub const EMCY_BASE: u16 = 0x80;
 /// The COB ID used for LSS slave responses
 pub const LSS_RESP_ID: CanId = CanId::Std(0x7E4);
 /// The COB ID used for LSS master requests

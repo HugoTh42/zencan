@@ -103,7 +103,7 @@ where
     ctx.wait_for_process(2).await;
 }
 
-fn fd_node() -> Node<'static, Callbacks<'static>, CanFdMessage, 64> {
+fn fd_node() -> Node<'static, Callbacks<'static>, CanFdMessage, object_dict6::EmcyState, 64> {
     let od = object_dict6::get_od();
     Node::new(
         NodeId::new(FD_NODE_ID).unwrap(),
@@ -114,7 +114,7 @@ fn fd_node() -> Node<'static, Callbacks<'static>, CanFdMessage, 64> {
     )
 }
 
-fn classic_node() -> Node<'static, Callbacks<'static>, CanMessage, 2> {
+fn classic_node() -> Node<'static, Callbacks<'static>, CanMessage, zencan_node::emcy::NoEmcy, 2> {
     let od = object_dict7::get_od();
     Node::new(
         NodeId::new(CLASSIC_NODE_ID).unwrap(),

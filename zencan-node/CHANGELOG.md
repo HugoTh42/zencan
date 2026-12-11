@@ -25,7 +25,15 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   classic nodes any cost. Cargo features are unified across the dependency graph, so a feature would
   have turned every node of a workspace into a 64-byte one as soon as one node used CAN FD. The
   device config is per node, and already drives code generation.
-
+- EMCY producer: a node reports errors with CiA 301 emergency messages, on classic CAN and on CAN
+  FD (8-byte frames). See [docs/emcy.md](../docs/emcy.md).
+  - The `emcy` module (`Emcy`, `EmcyStorage`, `EmcyError`, `NoEmcy` and the objects it implements),
+    reached by the application through `NodeState::emcy`.
+  - An `[emcy]` device config section (zencan-build), with `max_active_errors`, `history_size`
+    and `inhibit_time`. It adds the objects 0x1003, 0x1014 and 0x1015, and makes 0x1001 the live
+    error register. A node without the section pays nothing for EMCY.
+  - `EmcyMessage` and the `emcy_code` and `error_register` constants (zencan-common), and
+    `ZencanMessage::Emcy`.
 - The number of mapping entries per PDO is configurable. See
   [docs/canfd.md](../docs/canfd.md#mapping-entries).
   - A `max_mappings` setting in the `[pdos]` section of the device config (zencan-build), from 1 to
@@ -34,6 +42,9 @@ Human-friendly documentation of releases and what's changed in them for the zenc
     const parameter `M`, the number of mapping entries, which defaults to `N_MAPPING_PARAMS` (8), so
     existing code compiles unchanged. `MAX_MAPPING_PARAMS` (64) is the largest value.
   - `NodeMbox::new_generic`, to build a mailbox for any `M`. `NodeMbox::new` is for the default.
+  - On `NodeState` and `Node`, `M` comes after the EMCY support parameter:
+    `Node<'a, C, F, E, M>`. Code which names `M` names `E` too, e.g. with the `EmcyState` alias of
+    the generated module.
 
 ### Changed
 
@@ -52,6 +63,13 @@ Human-friendly documentation of releases and what's changed in them for the zenc
 - **Breaking:** `PdoData::new()` constructs classic CAN storage only; `PdoData::default()` is
   generic over the frame type.
 - **Breaking:** `DeviceConfig` (zencan-build) has a new `can` field.
+- `NodeState` and `Node` take an EMCY support type parameter, which defaults to `NoEmcy`. Existing
+  code is unaffected, and a node without EMCY pays nothing for it.
+- `Node::process` decodes NMT commands directly, which removes decoders which were unused from node
+  binaries.
+- **Breaking:** `DeviceConfig` (zencan-build) has a new `emcy` field.
+- **Breaking:** `ZencanMessage` (zencan-common) has a new `Emcy` variant, and frames with the IDs
+  0x81 to 0xFF now decode as EMCY messages.
 - TPDOs are read straight into their payload buffer, without an intermediate stack array.
 - The SDO server mailbox and `BlockSegment` parsing accept frames longer than 8 bytes, using the
   first 8, so that SDO messages padded in CAN FD frames are understood.

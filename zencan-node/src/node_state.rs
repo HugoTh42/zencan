@@ -3,6 +3,7 @@ use zencan_common::can::CanMessage;
 use zencan_common::protocol::NmtState;
 use zencan_common::AtomicCell;
 
+use crate::emcy::{EmcySupport, NoEmcy};
 use crate::node_frame::NodeFrame;
 use crate::object_dict::ObjectFlagSync;
 
@@ -27,10 +28,17 @@ impl NmtStateAccess for AtomicCell<NmtState> {
 /// config file. It is then provided to the node by the application when it is instantiated, and
 /// its NMT state is shared through the [`NmtStateAccess`] trait.
 ///
-/// `F` is the CAN frame type of the node's PDOs, [`CanMessage`] by default. `M` is their number of
-/// mapping entries, [`N_MAPPING_PARAMS`] by default.
+/// `F` is the CAN frame type of the node's PDOs, [`CanMessage`] by default. `E` is the EMCY support
+/// of the node: [`NoEmcy`] by default, which takes no room, or an [`Emcy`](crate::emcy::Emcy)
+/// producer for a node which has EMCY enabled in its device config. `M` is the number of mapping
+/// entries of the PDOs, [`N_MAPPING_PARAMS`] by default.
 #[allow(missing_debug_implementations)]
-pub struct NodeState<'a, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS> {
+pub struct NodeState<
+    'a,
+    F: NodeFrame = CanMessage,
+    E: EmcySupport = NoEmcy,
+    const M: usize = N_MAPPING_PARAMS,
+> {
     /// Pdo control objects for receive PDOs
     rpdos: &'a [Pdo<'a, F, M>],
     /// Pdo control objects for transmit PDOs
@@ -42,17 +50,30 @@ pub struct NodeState<'a, F: NodeFrame = CanMessage, const M: usize = N_MAPPING_P
     storage_context: StorageContext,
     /// Global storage for the NMT state
     nmt_state: AtomicCell<NmtState>,
+    /// The EMCY producer, or [`NoEmcy`]
+    emcy: E,
 }
 
-impl<F: NodeFrame, const M: usize> NmtStateAccess for NodeState<'_, F, M> {
+impl<F: NodeFrame, E: EmcySupport, const M: usize> NmtStateAccess for NodeState<'_, F, E, M> {
     fn nmt_state(&self) -> NmtState {
         self.nmt_state.load()
     }
 }
 
-impl<'a, F: NodeFrame, const M: usize> NodeState<'a, F, M> {
-    /// Create a new NodeState object
+impl<'a, F: NodeFrame, const M: usize> NodeState<'a, F, NoEmcy, M> {
+    /// Create a new NodeState object for a node which does not produce EMCY messages
     pub const fn new(rpdos: &'a [Pdo<'a, F, M>], tpdos: &'a [Pdo<'a, F, M>]) -> Self {
+        Self::with_emcy(rpdos, tpdos, NoEmcy)
+    }
+}
+
+impl<'a, F: NodeFrame, E: EmcySupport, const M: usize> NodeState<'a, F, E, M> {
+    /// Create a new NodeState object with the given EMCY support
+    pub const fn with_emcy(
+        rpdos: &'a [Pdo<'a, F, M>],
+        tpdos: &'a [Pdo<'a, F, M>],
+        emcy: E,
+    ) -> Self {
         let object_flag_sync = ObjectFlagSync::new();
         let storage_context = StorageContext::new();
 
@@ -62,6 +83,7 @@ impl<'a, F: NodeFrame, const M: usize> NodeState<'a, F, M> {
             object_flag_sync,
             storage_context,
             nmt_state: AtomicCell::new(NmtState::Bootup),
+            emcy,
         }
     }
 
@@ -85,6 +107,14 @@ impl<'a, F: NodeFrame, const M: usize> NodeState<'a, F, M> {
     /// Access the storage_context as a const function
     pub const fn storage_context(&'a self) -> &'a StorageContext {
         &self.storage_context
+    }
+
+    /// Access the EMCY support as a const function
+    ///
+    /// On a node which has EMCY enabled, this is the [`Emcy`](crate::emcy::Emcy) producer the
+    /// application uses to raise and clear errors.
+    pub const fn emcy(&'a self) -> &'a E {
+        &self.emcy
     }
 
     /// Set the NMT state

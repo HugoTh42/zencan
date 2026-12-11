@@ -8,6 +8,9 @@ autostart = "disabled"
 [can]
 frame_format = "fd"
 
+# EMCY together with a non-default number of mapping entries
+[emcy]
+
 [identity]
 vendor_id = 1234
 product_code = 12006

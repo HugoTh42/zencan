@@ -56,7 +56,8 @@ fn generated_nodes_export_max_pdo_mappings() {
     assert_eq!(64, object_dict6::MAX_PDO_MAPPINGS);
     assert_eq!(2, object_dict7::MAX_PDO_MAPPINGS);
     let _: &'static NodeMbox<CanFdMessage, 64> = object_dict6::get_od().node_mbox();
-    let _: &'static NodeState<'static, CanFdMessage, 64> = object_dict6::get_od().node_state();
+    let _: &'static NodeState<'static, CanFdMessage, object_dict6::EmcyState, 64> =
+        object_dict6::get_od().node_state();
     let _: &'static NodeMbox<CanMessage, 2> = object_dict7::get_od().node_mbox();
     let _: &'static NodeMbox<object_dict7::Frame, { object_dict7::MAX_PDO_MAPPINGS }> =
         object_dict7::get_od().node_mbox();
@@ -143,4 +144,23 @@ fn nodes_with_other_mapping_counts_are_created_without_annotations() {
     }
     assert_eq!(6, node6.node_id());
     assert_eq!(7, node7.node_id());
+}
+
+#[test]
+fn emcy_objects_are_generated_only_with_an_emcy_section() {
+    // Example 5 has an [emcy] section
+    let od5 = integration_tests::object_dict5::get_od();
+    for index in [0x1001, 0x1003, 0x1014, 0x1015] {
+        assert!(find_object(od5.od_table(), index).is_some(), "0x{index:x}");
+    }
+    // Examples 1 and 3 do not: 0x1001 is the plain generated object
+    for od_table in [
+        object_dict1::get_od().od_table(),
+        object_dict3::get_od().od_table(),
+    ] {
+        assert!(find_object(od_table, 0x1001).is_some());
+        for index in [0x1003, 0x1014, 0x1015] {
+            assert!(find_object(od_table, index).is_none(), "0x{index:x}");
+        }
+    }
 }

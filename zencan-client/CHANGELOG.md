@@ -10,6 +10,9 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   `zencan_common::can::ClassicAdapter` to run `SdoClient`, `NmtMaster`, `LssMaster` or `BusManager`
   on a CAN FD bus. See [docs/canfd.md](../docs/canfd.md).
 - `NmtMaster::nmt_enter_preop` to command nodes into the PreOperational state.
+- `EmcyListener` to receive the EMCY messages produced by nodes, from all nodes or from a single
+  one. It recognizes EMCY messages on the default COB-IDs (`0x80 + node ID`).
+- `BusManager::emcy_listener` to get an `EmcyListener` fed by the manager's receiver.
 
 ### Changed
 

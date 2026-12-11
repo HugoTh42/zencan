@@ -30,6 +30,7 @@ Only PDOs grow: a CAN FD PDO carries up to 64 bytes. Every other protocol zencan
 NMT, LSS, heartbeat, SYNC) fits in 8 bytes and keeps exactly its CiA 301 encoding. These messages are
 still built as `CanMessage` and are converted to the node's frame type at the mailbox boundary. On a
 CAN FD bus they travel in 8-byte CAN FD frames, with the data phase at the data bit rate.
+EMCY messages are 8-byte frames in the CiA 301 format too (see [emcy.md](emcy.md)).
 
 The node's transport path is generic over the frame type, with `CanMessage` as the default
 everywhere: `NodeMbox<F>`, `Node<C, F>`, `NodeState<F>`, `Pdo<F>`, `PdoData<F>`, the PDO objects,

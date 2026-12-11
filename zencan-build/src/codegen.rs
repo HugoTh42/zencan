@@ -121,7 +121,21 @@ fn validate_pdo_defaults(
     Ok(())
 }
 
+/// Check the EMCY section, if any
+fn validate_emcy(dev: &DeviceConfig) -> Result<(), CompileError> {
+    if let Some(message) = dev.emcy.as_ref().and_then(|e| e.validate().err()) {
+        // Report it like the same error found while parsing the TOML file
+        return Err(CompileError::DeviceConfig {
+            source: crate::device_config::LoadError::TomlParsing {
+                source: <toml::de::Error as serde::de::Error>::custom(message),
+            },
+        });
+    }
+    Ok(())
+}
+
 fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
+    validate_emcy(dev)?;
     let mut specs = dev.elaborate()?;
     specs.sort_by_key(|s| s.index);
     validate_pdo_defaults(dev, &specs)?;
@@ -185,6 +199,30 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
         FrameFormat::Fd => quote!(zencan_node::common::can::CanFdMessage),
     };
     let max_mappings = proc_macro2::Literal::u8_unsuffixed(dev.pdos.max_mappings);
+    let (emcy_type, emcy_storage, emcy_init) = match &dev.emcy {
+        Some(emcy) => {
+            let active = emcy.max_active_errors as usize;
+            let history = emcy.history_size as usize;
+            let inhibit = emcy.inhibit_time;
+            (
+                quote!(zencan_node::emcy::Emcy<'static>),
+                quote! {
+                    static EMCY_STORAGE: zencan_node::emcy::EmcyStorage<#active, #history> =
+                        zencan_node::emcy::EmcyStorage::new();
+                },
+                quote!(NodeState::with_emcy(
+                    rpdos,
+                    tpdos,
+                    zencan_node::emcy::Emcy::new(&EMCY_STORAGE, #inhibit)
+                )),
+            )
+        }
+        None => (
+            quote!(zencan_node::emcy::NoEmcy),
+            quote!(),
+            quote!(NodeState::new(rpdos, tpdos)),
+        ),
+    };
     let nr = dev.pdos.num_rpdo as usize;
     let nt = dev.pdos.num_tpdo as usize;
     let rp = (0..nr).map(|i| {
@@ -208,6 +246,9 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
             use zencan_node::init_cell::{InitCell, StaticStorage};
             /// The CAN frame type exchanged with the node, as selected by the device config
             pub type Frame = #frame;
+            /// The EMCY support of the node: the EMCY producer if the device config has an `[emcy]`
+            /// section, otherwise `NoEmcy`
+            pub type EmcyState = #emcy_type;
             /// The maximum number of mapping entries per PDO, as selected by the device config
             pub const MAX_PDO_MAPPINGS: usize = #max_mappings;
             // The node types, for PDOs of MAX_PDO_MAPPINGS mapping entries
@@ -216,10 +257,11 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
             type PdoCommObject<'a, F> = zencan_node::pdo::PdoCommObject<'a, F, MAX_PDO_MAPPINGS>;
             type PdoMappingObject<'a, F> =
                 zencan_node::pdo::PdoMappingObject<'a, F, MAX_PDO_MAPPINGS>;
-            type NodeState<'a, F> = zencan_node::NodeState<'a, F, MAX_PDO_MAPPINGS>;
+            type NodeState<'a, F> = zencan_node::NodeState<'a, F, EmcyState, MAX_PDO_MAPPINGS>;
             type NodeMbox<F> = zencan_node::NodeMbox<F, MAX_PDO_MAPPINGS>;
             #definitions
             #allocations
+            #emcy_storage
             static DICT: InitCell<ObjectDict> = InitCell::new();
             static RPDO_DATA: StaticStorage<[PdoData<'static, Frame>; #nr]> = StaticStorage::new();
             static TPDO_DATA: StaticStorage<[PdoData<'static, Frame>; #nt]> = StaticStorage::new();
@@ -324,7 +366,7 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
                     let tpdo_ptr = TPDOS.as_ptr().cast::<Pdo<'static, Frame>>();
                     #(#tp)*
                     let tpdos: &'static [Pdo<'static, Frame>; #nt] = &*tpdo_ptr.cast();
-                    let node_state = NODE_STATE.write(NodeState::new(rpdos, tpdos));
+                    let node_state = NODE_STATE.write(#emcy_init);
                     #constructors
 
                     NODE_MBOX.write(NodeMbox::new_generic(
@@ -503,6 +545,86 @@ mod tests {
                 error_message(&config),
                 &format!("max_mappings is {value}, but must be between 1 and 64")
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod emcy_tests {
+    use super::*;
+    use assertables::{assert_contains, assert_not_contains};
+
+    fn generate_code(extra: &str) -> Result<String, CompileError> {
+        let config = DeviceConfig::load_from_str(&format!(
+            r#"
+            device_name = "test"
+            [identity]
+            vendor_id = 0
+            product_code = 1
+            revision_number = 2
+            {extra}
+            "#
+        ))
+        .unwrap();
+        device_config_to_string(&config, true)
+    }
+
+    #[test]
+    fn test_code_without_emcy() {
+        let code = generate_code("").unwrap();
+        assert_contains!(
+            code.as_str(),
+            "pub type EmcyState = zencan_node::emcy::NoEmcy;"
+        );
+        assert_contains!(code.as_str(), "NodeState::new(rpdos, tpdos)");
+        assert_not_contains!(code.as_str(), "EMCY_STORAGE");
+        assert_not_contains!(code.as_str(), "with_emcy");
+        assert_not_contains!(code.as_str(), "ErrorRegisterObject");
+    }
+
+    #[test]
+    fn test_code_with_emcy() {
+        let code =
+            generate_code("[emcy]\nmax_active_errors = 3\nhistory_size = 5\ninhibit_time = 7")
+                .unwrap();
+        assert_contains!(
+            code.as_str(),
+            "pub type EmcyState = zencan_node::emcy::Emcy<'static>;"
+        );
+        assert_contains!(code.as_str(), "EmcyStorage<3usize, 5usize>");
+        assert_contains!(code.as_str(), "NodeState::with_emcy(");
+        assert_contains!(code.as_str(), "Emcy::new(&EMCY_STORAGE, 7u16)");
+        assert_not_contains!(code.as_str(), "NodeState::new(rpdos, tpdos)");
+        for object in [
+            "ErrorRegisterObject",
+            "ErrorHistoryObject",
+            "EmcyCobIdObject",
+            "EmcyInhibitTimeObject",
+        ] {
+            assert_contains!(code.as_str(), object);
+        }
+    }
+
+    #[test]
+    fn test_invalid_emcy_sizes_fail_generation() {
+        // The loader rejects these, but a config can also be built programmatically
+        for (active, history) in [(0, 8), (8, 0), (8, 255)] {
+            let mut config = DeviceConfig::load_from_str(
+                r#"
+                device_name = "test"
+                [identity]
+                vendor_id = 0
+                product_code = 1
+                revision_number = 2
+                [emcy]
+                "#,
+            )
+            .unwrap();
+            let emcy = config.emcy.as_mut().unwrap();
+            emcy.max_active_errors = active;
+            emcy.history_size = history;
+            let err = device_config_to_string(&config, false).unwrap_err();
+            assert_contains!(err.to_string().as_str(), "[emcy]");
         }
     }
 }

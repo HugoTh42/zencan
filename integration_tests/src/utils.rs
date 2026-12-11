@@ -7,7 +7,7 @@ use zencan_common::{
     can::{AsyncCanReceiver, CanFdMessage, ClassicAdapter},
     protocol::ZencanMessage,
 };
-use zencan_node::{Node, NodeCallbacks, NodeFrame};
+use zencan_node::{emcy::EmcySupport, Node, NodeCallbacks, NodeFrame};
 
 pub fn get_sdo_client<'a>(
     bus: &mut SimBus<'a>,
@@ -34,13 +34,15 @@ pub fn get_fd_sdo_client<'a>(bus: &mut SimBus<'a, CanFdMessage>, node_id: u8) ->
     )
 }
 
-/// A node the background process task can run, whatever its callbacks, frame type and number of
-/// PDO mapping entries
+/// A node the background process task can run, whatever its callbacks, frame type, EMCY support and
+/// number of PDO mapping entries
 pub trait ProcessNode {
     fn process(&mut self, now_us: u64) -> bool;
 }
 
-impl<C: NodeCallbacks, F: NodeFrame, const M: usize> ProcessNode for Node<'_, C, F, M> {
+impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> ProcessNode
+    for Node<'_, C, F, E, M>
+{
     fn process(&mut self, now_us: u64) -> bool {
         Node::process(self, now_us)
     }

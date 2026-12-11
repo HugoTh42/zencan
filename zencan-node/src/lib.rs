@@ -14,6 +14,8 @@
 //! * Implements an *SDO* server, allowing a remote client to access objects in the dictionary.
 //! * Implements transmit and receive PDOs, allowing the mapping of objects to user-specified CAN
 //!   IDs for reading and writing those objects.
+//! * Implements an *EMCY* producer, to report errors with emergency messages. It is optional, and
+//!   costs nothing for the nodes which do not enable it.
 //! * Provides callback hooks to allow for persistent storage of selected object values on command.
 //!
 //! # Getting Started
@@ -181,6 +183,25 @@
 //! as given by [`CanFdMessage::brs`](common::can::CanFdMessage::brs). For classic frames these are
 //! just the frame's data. See `docs/canfd.md` in the repository for details.
 //!
+//! ## Reporting errors (EMCY)
+//!
+//! A node which has an `[emcy]` section in its device config can report errors with emergency
+//! messages. The application raises an error, identified by its emergency error code, when it
+//! detects it, and clears it when it is gone. The messages are sent by [`Node::process`]. See the
+//! [`emcy`] module for the details.
+//!
+//! ```ignore
+//! use zencan_node::common::protocol::{emcy_code, error_register};
+//!
+//! let emcy = zencan::get_od().node_state().emcy();
+//!
+//! // Report the error once, when it is detected
+//! emcy.raise(emcy_code::TEMPERATURE | 0x01, error_register::TEMPERATURE, [0; 5]).ok();
+//!
+//! // Clear it when it is gone: the node sends an error reset message
+//! emcy.clear(emcy_code::TEMPERATURE | 0x01);
+//! ```
+//!
 //! ## Calling periodic process method
 //!
 //! To execute the Node logic, the [`Node::process`] function must be called periodically.  While it
@@ -210,6 +231,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bootloader;
+pub mod emcy;
 mod identity_object;
 #[doc(hidden)]
 pub mod init_cell;

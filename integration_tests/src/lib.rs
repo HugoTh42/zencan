@@ -11,6 +11,10 @@ pub mod object_dict3 {
 pub mod object_dict4 {
     zencan_node::include_modules!(EXAMPLE4);
 }
+/// A classic CAN node with an EMCY producer
+pub mod object_dict5 {
+    zencan_node::include_modules!(EXAMPLE5);
+}
 /// A CAN FD node whose PDOs hold up to 64 mapping entries
 pub mod object_dict6 {
     zencan_node::include_modules!(EXAMPLE6);
