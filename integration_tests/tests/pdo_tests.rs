@@ -113,7 +113,9 @@ async fn test_rpdo_assignment() {
         assert_eq!(u24::new(0), client.read_u24(0x300C, 12).await.unwrap());
 
         // Modify RPDO0 to map to object 0x2000, subindex 1, length 32 bits
+        // The entries can only be written while the number of valid mappings is 0
         let mapping_entry: u32 = (0x2000 << 16) | (1 << 8) | 32;
+        client.write_u8(0x1600, 0, 0).await.unwrap();
         client.write_u32(0x1600, 1, mapping_entry).await.unwrap();
         // // Set the number of valid mappings
         client.write_u8(0x1600, 0, 2).await.unwrap();
@@ -873,8 +875,20 @@ async fn test_mapping_longer_than_frame_rejected() {
         assert_eq!(2, client.read_u8(0x1A00, 0).await.unwrap());
 
         // The same on an RPDO. RPDO0 maps 0x2000sub2 and 0x300Csub12 by default: 7 bytes. A third
-        // 4-byte entry makes 11, and the previous count is kept.
+        // 4-byte entry makes 11. It cannot be written while the mapping is active.
         assert_eq!(2, client.read_u8(0x1600, 0).await.unwrap());
+        assert_eq!(
+            SdoClientError::ServerAbort {
+                index: 0x1600,
+                sub: 3,
+                abort_code: RawAbortCode::Valid(AbortCode::UnsupportedAccess)
+            },
+            client
+                .write_u32(0x1600, 3, (0x2000 << 16) | (1 << 8) | 32)
+                .await
+                .unwrap_err()
+        );
+        client.write_u8(0x1600, 0, 0).await.unwrap();
         client
             .write_u32(0x1600, 3, (0x2000 << 16) | (1 << 8) | 32)
             .await
@@ -887,7 +901,8 @@ async fn test_mapping_longer_than_frame_rejected() {
             },
             client.write_u8(0x1600, 0, 3).await.unwrap_err()
         );
-        assert_eq!(2, client.read_u8(0x1600, 0).await.unwrap());
+        assert_eq!(0, client.read_u8(0x1600, 0).await.unwrap());
+        client.write_u8(0x1600, 0, 2).await.unwrap();
     };
 
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;

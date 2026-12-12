@@ -48,6 +48,12 @@ Human-friendly documentation of releases and what's changed in them for the zenc
 
 ### Changed
 
+- **Behaviour change:** a PDO mapping entry (subs 1+ of 0x1600+ and 0x1A00+) can only be written
+  while the mapping count (sub 0) is 0. Otherwise the write is refused with abort code 0x06010000
+  (`UnsupportedAccess`). Clients must set the count to 0, write the entries, then write the count,
+  as CiA 301 describes and as zencan-client does. This keeps an accepted mapping within one frame.
+- Stored PDO mappings are restored entries first, then the count. A stored mapping which exceeds
+  one frame is restored with a count of 0 instead of being truncated when sent.
 - **Breaking:** `DevicePdoConfig` (zencan-build) has a new public field `max_mappings`. Struct
   literals must set it, e.g. with `..Default::default()`.
 - The mapping objects 0x1600+ and 0x1A00+ declare `max_mappings` sub objects, instead of 64 of which
@@ -81,6 +87,8 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   refused with abort code 0x06040042 (`PdoTooLong`) when written, instead of being accepted and
   truncated when sent. So is a mapping count above the number of entries the PDO has room for.
   Writing an empty value to sub 0 of a PDO mapping object no longer panics.
+- With EMCY support, object 0x1014 read right after boot-up gives `0x80 + node ID`, instead of
+  0x80 until the next call of `Node::process`.
 - Receiving an RPDO whose mapping count covers an entry which was never written no longer panics.
   The set entries before it are stored and passed to `Callbacks::pdo_received`.
 - Deprecation warning from tokio 1.53.3 in the socketcan backend (`AsyncFd::new`).

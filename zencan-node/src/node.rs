@@ -499,9 +499,15 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
         // support this is compiled out, arguments included. Nothing is sent by the call which
         // boots the node: the EMCY ID has a higher priority than the boot-up message, and would
         // overtake it in the transmit queue.
-        if E::ENABLED && !booting {
+        if E::ENABLED {
             let mbox = self.mbox;
-            let nmt_state = self.nmt_state();
+            // Passing Bootup on that call sends nothing, but lets the producer learn the node ID,
+            // which the default value of object 0x1014 depends on
+            let nmt_state = if booting {
+                NmtState::Bootup
+            } else {
+                self.nmt_state()
+            };
             let sent = self
                 .state
                 .emcy()

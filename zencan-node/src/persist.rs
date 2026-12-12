@@ -270,6 +270,10 @@ pub fn restore_stored_objects_ranged(
     start_index: u16,
     end_index: u16,
 ) {
+    // The count of a PDO mapping object is stored before its entries, but the entries can only be
+    // written while the count is 0. Write 0 in its place, and the stored count once the entries of
+    // that object are restored.
+    let mut pending_count: Option<(u16, &[u8])> = None;
     let reader = PersistNodeReader::new(stored_data);
     for item in reader {
         match item {
@@ -277,13 +281,22 @@ pub fn restore_stored_objects_ranged(
                 if restore.index < start_index || restore.index > end_index {
                     continue;
                 }
+                if pending_count.is_some_and(|(index, _)| index != restore.index) {
+                    write_pending_count(od, pending_count.take());
+                }
                 if let Some(obj) = find_object(od, restore.index) {
                     if let Ok(_sub_info) = obj.sub_info(restore.sub) {
                         debug!(
                             "Restoring 0x{:x}sub{} with {:?}",
                             restore.index, restore.sub, restore.data
                         );
-                        if let Err(abort_code) = obj.write(restore.sub, restore.data) {
+                        let data = if restore.sub == 0 && is_pdo_mapping_index(restore.index) {
+                            pending_count = Some((restore.index, restore.data));
+                            &[0][..]
+                        } else {
+                            restore.data
+                        };
+                        if let Err(abort_code) = obj.write(restore.sub, data) {
                             warn!(
                                 "Error restoring object 0x{:x}sub{}: {:x}",
                                 restore.index, restore.sub, abort_code as u32
@@ -300,6 +313,27 @@ pub fn restore_stored_objects_ranged(
                 }
             }
             PersistNodeRef::Unknown(id) => warn!("Unknown persisted object read: {}", id[0]),
+        }
+    }
+    write_pending_count(od, pending_count);
+}
+
+/// Returns true for the RPDO (0x1600) and TPDO (0x1A00) mapping parameter objects
+fn is_pdo_mapping_index(index: u16) -> bool {
+    matches!(index, 0x1600..=0x17FF | 0x1A00..=0x1BFF)
+}
+
+/// Write the stored count of a PDO mapping object, held back until its entries were restored
+fn write_pending_count(od: &[ODEntry], pending: Option<(u16, &[u8])>) {
+    let Some((index, count)) = pending else {
+        return;
+    };
+    if let Some(obj) = find_object(od, index) {
+        if let Err(abort_code) = obj.write(0, count) {
+            warn!(
+                "Error restoring object 0x{:x}sub0: {:x}",
+                index, abort_code as u32
+            );
         }
     }
 }

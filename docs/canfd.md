@@ -111,6 +111,13 @@ mapping count (sub 0 of 0x1600+ or 0x1A00+) whose entries exceed one frame is re
 code 0x06040042 (`PdoTooLong`), in both formats. So is a count above `max_mappings`, and a sub index
 above `max_mappings` gives `NoSuchSubIndex`.
 
+A mapping entry can only be written while the count is 0, as CiA 301 has clients do: set the count
+to 0, write the entries, then write the count. Writing an entry while the count is not 0 is refused
+with abort code 0x06010000 (`UnsupportedAccess`), so a mapping which was accepted cannot grow past
+the frame afterwards. zencan-client configures PDOs in that order. Stored mappings are restored the
+same way: a stored mapping which does not fit is restored with a count of 0, and a warning is
+logged.
+
 ### Mapping entries
 
 The number of mapping entries per PDO is set for the whole node, with `max_mappings` in the `[pdos]`
@@ -230,13 +237,6 @@ let manager = BusManager::new(ClassicAdapter::new(tx), ClassicAdapter::new(rx));
   frames, so a client must listen on a CAN FD capable socket (`open_socketcan_fd`).
 - **Bus compatibility.** CAN FD frames are protocol errors for controllers that only know classic
   CAN. Every node on the bus must be CAN FD capable, or at least CAN FD tolerant.
-- **Only the mapping count is checked.** A count is checked against the entries present when it is
-  written. Entries of an active mapping rewritten in place are not checked again: CiA 301 has
-  clients write a count of 0 before changing the entries, which zencan-client does. What exceeds
-  the frame is not transmitted. Stored objects are restored count first, so the stored count is
-  checked against the entries present before the restore: an oversized mapping saved after an
-  in-place rewrite comes back unchecked, and restoring over a different mapping without a reset
-  first can refuse the stored count while still restoring its entries.
 - **stm32l5-minimal runs its data phase at 1 Mbit/s.** Faster rates need transceiver delay
   compensation, which fdcan 0.2 does not configure.
 

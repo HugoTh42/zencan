@@ -243,6 +243,7 @@ async fn test_fd_mapping_sub_index_limit() {
     let test_task = move |_ctx: TestContext| async move {
         for mapping in [TPDO_MAPPING, RPDO_MAPPING] {
             // Sub 64 exists
+            client.write_u8(mapping, 0, 0).await.unwrap();
             client.read_u32(mapping, 64).await.unwrap();
             client
                 .write_u32(mapping, 64, entry(0x2000, 1, 8))
@@ -264,7 +265,6 @@ async fn test_fd_mapping_sub_index_limit() {
         }
 
         // A count of 65 is above the maximum
-        client.write_u8(TPDO_MAPPING, 0, 0).await.unwrap();
         assert_eq!(
             abort(TPDO_MAPPING, 0, AbortCode::PdoTooLong),
             client.write_u8(TPDO_MAPPING, 0, 65).await.unwrap_err()
@@ -275,8 +275,8 @@ async fn test_fd_mapping_sub_index_limit() {
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
 }
 
-/// 64 entries which together are longer than a CAN FD frame are refused, and the previous count
-/// stays in effect, also on the bus
+/// 64 entries which together are longer than a CAN FD frame are refused, and the entries which
+/// fit can then be activated
 #[serial]
 #[tokio::test]
 async fn test_fd_mapping_longer_than_frame_rejected() {
@@ -296,7 +296,17 @@ async fn test_fd_mapping_longer_than_frame_rejected() {
         let mut entries: Vec<u32> = (0..63).map(|i| entry(0x2000, i as u8 + 1, 8)).collect();
         write_mapping(&mut client, TPDO_MAPPING, &entries).await;
 
+        // An entry cannot be added while the mapping is active
+        assert_eq!(
+            abort(TPDO_MAPPING, 64, AbortCode::UnsupportedAccess),
+            client
+                .write_u32(TPDO_MAPPING, 64, entry(0x2001, 0, 16))
+                .await
+                .unwrap_err()
+        );
+
         // The 64th entry is the 16-bit object 0x2001: 65 bytes in total
+        client.write_u8(TPDO_MAPPING, 0, 0).await.unwrap();
         client
             .write_u32(TPDO_MAPPING, 64, entry(0x2001, 0, 16))
             .await
@@ -305,9 +315,10 @@ async fn test_fd_mapping_longer_than_frame_rejected() {
             abort(TPDO_MAPPING, 0, AbortCode::PdoTooLong),
             client.write_u8(TPDO_MAPPING, 0, 64).await.unwrap_err()
         );
-        assert_eq!(63, client.read_u8(TPDO_MAPPING, 0).await.unwrap());
+        assert_eq!(0, client.read_u8(TPDO_MAPPING, 0).await.unwrap());
 
-        // The TPDO is still the 63-byte one
+        // The first 63 entries still fit, and are what the TPDO carries
+        client.write_u8(TPDO_MAPPING, 0, 63).await.unwrap();
         for i in 0..63 {
             client.write_u8(0x2000, i as u8 + 1, byte(i)).await.unwrap();
         }
