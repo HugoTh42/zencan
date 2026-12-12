@@ -109,7 +109,8 @@ impl SdoComms {
                     send_complete,
                 } => {
                     // Send blocks
-                    let total_segments = (block_size as usize).div_ceil(7);
+                    // A sub-block without data, as for an empty value, is sent as one segment
+                    let total_segments = (block_size as usize).div_ceil(7).max(1);
                     let read_idx = current_segment as usize * 7;
                     let bytes_remaining = block_size as usize - read_idx;
                     let segment_size = bytes_remaining.min(7);

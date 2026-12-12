@@ -876,8 +876,10 @@ impl<F: NodeFrame, const M: usize> ObjectAccess for PdoMappingObject<'_, F, M> {
                 0u32
             };
             let bytes = value.to_le_bytes();
-            let read_len = buf.len().min(bytes.len() - offset);
-            buf[..read_len].copy_from_slice(&bytes[offset..offset + read_len]);
+            // An offset past the value reads nothing
+            let bytes = bytes.get(offset..).unwrap_or(&[]);
+            let read_len = buf.len().min(bytes.len());
+            buf[..read_len].copy_from_slice(&bytes[..read_len]);
             Ok(read_len)
         } else {
             Err(AbortCode::NoSuchSubIndex)
@@ -1365,6 +1367,23 @@ mod tests {
     #[test]
     fn test_fd_entry_rewrite_refused() {
         check_entry_rewrite_refused::<CanFdMessage>();
+    }
+
+    /// Reading a mapping entry from an offset past its 4 bytes gives nothing
+    #[test]
+    fn test_mapping_entry_read_with_offset() {
+        let od = WideOd::new();
+        let pdo = wide_pdo::<CanMessage>(od, &[]);
+        let obj = PdoMappingObject::new(pdo);
+        write_entry(&obj, 1, mapping(0x2000, 32)).unwrap();
+
+        let value = mapping(0x2000, 32).to_le_bytes();
+        let mut buf = [0; 4];
+        assert_eq!(Ok(2), obj.read(1, 2, &mut buf));
+        assert_eq!(value[2..], buf[..2]);
+        for offset in [4, 5, usize::MAX] {
+            assert_eq!(Ok(0), obj.read(1, offset, &mut buf));
+        }
     }
 
     #[test]

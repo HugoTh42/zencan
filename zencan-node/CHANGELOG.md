@@ -87,6 +87,10 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   refused with abort code 0x06040042 (`PdoTooLong`) when written, instead of being accepted and
   truncated when sent. So is a mapping count above the number of entries the PDO has room for.
   Writing an empty value to sub 0 of a PDO mapping object no longer panics.
+- Three panics which an SDO client could trigger: a block upload sub-block refused twice in a row,
+  the block upload of an empty value, and a read of a PDO mapping entry from an offset above 4.
+- A block upload sub-block which the client asks for again is sent again, and the transfer then
+  continues after it. It used to be sent a third time, with a CRC which counted it twice.
 - With EMCY support, object 0x1014 read right after boot-up gives `0x80 + node ID`, instead of
   0x80 until the next call of `Node::process`.
 - Receiving an RPDO whose mapping count covers an entry which was never written no longer panics.
