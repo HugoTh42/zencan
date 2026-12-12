@@ -24,10 +24,22 @@
 //! product_code = 1032
 //! revision_number = 1
 //!
+//! # Selects the CAN frame format: "classic" (the default when the section is absent) or "fd"
+//! [can]
+//! frame_format = "classic"
+//!
+//! # Enables the emergency (EMCY) producer. Omit the section to leave EMCY out of the node.
+//! [emcy]
+//! max_active_errors = 8
+//! history_size = 8
+//! inhibit_time = 0
+//!
 //! # Defines the number of PDOs the device will support, and their default configurations
 //! [pdos]
 //! num_rpdo = 4
 //! num_tpdo = 4
+//! # The maximum number of mapping entries per PDO: 1 to 64, 8 (the default) when absent
+//! max_mappings = 8
 //!
 //! # Configure the first TPDO to transmit object 0x2000sub1 on COB ID (0x200 + NODE_ID)
 //! [pdos.tpdo.0]
@@ -51,12 +63,74 @@
 //! pdo_mapping = "tpdo"
 //! ```
 //!
+//! # CAN FD
+//!
+//! Setting `frame_format = "fd"` in the `[can]` section generates a node exchanging
+//! [`CanFdMessage`](zencan_common::can::CanFdMessage) frames instead of
+//! [`CanMessage`](zencan_common::can::CanMessage): PDOs may then carry up to 64 bytes instead of 8.
+//! The generated module exports the frame type as `Frame`, for use by the application and its CAN
+//! driver.
+//!
+//! CAN FD has no remote frames, so every default PDO of a CAN FD node must set
+//! `rtr_disabled = true`.
+//!
+//! # PDO mapping entries
+//!
+//! `max_mappings` in the `[pdos]` section sets how many mapping entries each PDO of the node can
+//! hold: 1 to 64, and 8 when absent. Mappings are byte-aligned, so 8 entries always fill a classic
+//! CAN frame. A CAN FD node which maps objects shorter than 8 bytes needs more entries to fill a
+//! 64-byte frame, up to 64 for one-byte objects. The PDO length is still limited by the frame: 8
+//! bytes in classic CAN and 64 bytes in CAN FD.
+//!
+//! Every PDO stores `max_mappings` entries, so the value trades RAM against flexibility; nodes
+//! which keep the default are unaffected. The generated module exports the value as
+//! `MAX_PDO_MAPPINGS`.
+//!
+//! # Emergency messages (EMCY)
+//!
+//! A node reports internal errors with EMCY messages when the device config has an `[emcy]`
+//! section. The presence of the section, even an empty one, enables EMCY; without it nothing is
+//! generated for EMCY and the node pays no RAM or flash for it. The section has these keys, all
+//! optional:
+//!
+//! | Key                 | Default | Description |
+//! | ------------------- | ------- | ----------- |
+//! | `max_active_errors` | 8       | Size of the table of simultaneously active errors. At least 1. |
+//! | `history_size`      | 8       | Number of records kept for the error history (object 0x1003) and queued for transmission. From 1 to 254. |
+//! | `inhibit_time`      | 0       | Default value of the EMCY inhibit time (object 0x1015), in multiples of 100 us. |
+//!
+//! ```toml
+//! [emcy]
+//! max_active_errors = 4
+//! history_size = 4
+//! ```
+//!
+//! The generated module exports the type of the EMCY producer as `EmcyState`, and the
+//! application raises and clears errors through `get_od().node_state().emcy()`. See
+//! `zencan_node::emcy`.
+//!
 //! # Object Namespaces
 //!
 //! Application specific objects should be defined in the range 0x2000-0x4fff. Many objects will be
 //! created by default in addition to the ones defined by the user.
 //!
 //! # Standard Objects
+//!
+//! ## 0x1000 - Device Type
+//!
+//! A VAR object containing a u32 which identifies the device profile. This value is set by
+//! [DeviceConfig::device_type].
+//!
+//! ## 0x1001 - Error Register
+//!
+//! A VAR object containing a u8. It is always 0 unless the device config has an `[emcy]` section, in
+//! which case it holds the live error register, as reported in EMCY messages.
+//!
+//! ## 0x1003 - Pre-defined Error Field
+//!
+//! Only with an `[emcy]` section. An array of [`EmcyConfig::history_size`] u32 elements holding the
+//! error history, most recent first. Sub-object 0 is the number of records, and writing 0 to it
+//! clears the history.
 //!
 //! ## 0x1008 - Device Name
 //!
@@ -82,7 +156,18 @@
 //! When read, sub-object 1 will return a 1 if a storage callback has been provided by the
 //! application, indicating that saving is supported.
 //!
-//! To trigger a save, write a u32 with the [magic value](crate::object_model::values::SAVE_CMD).
+//! To trigger a save, write a u32 with the
+//! [magic value](zencan_common::object_model::values::SAVE_CMD).
+//!
+//! ## 0x1014 - COB-ID EMCY
+//!
+//! Only with an `[emcy]` section. A VAR object of type u32, holding the COB-ID of the EMCY message.
+//! It defaults to 0x80 plus the node ID.
+//!
+//! ## 0x1015 - Inhibit Time EMCY
+//!
+//! Only with an `[emcy]` section. A VAR object of type u16, holding the minimum time between two
+//! EMCY messages in multiples of 100 us. It is set by [`EmcyConfig::inhibit_time`].
 //!
 //! ## 0x1017 - Heartbeat Producer Time
 //!
@@ -112,8 +197,8 @@
 //! One object for each RPDO supported by the node. This configures which sub objects the data in
 //! the PDO message maps to.
 //!
-//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through 9 specify a list of
-//! sub objects to map to.
+//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through `max_mappings` (see
+//! [DevicePdoConfig::max_mappings], 8 by default) specify a list of sub objects to map to.
 //!
 //! ## 0x1800 to 0x1800 + N - TPDO Communications Parameter
 //!
@@ -124,8 +209,8 @@
 //! One object for each TPDO supported by the node. This configures which sub objects the data in
 //! the PDO message maps to.
 //!
-//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through 9 specify a list of
-//! sub objects to map to.
+//! Sub Object 0 contains the number of valid mappings. Sub objects 1 through `max_mappings` (see
+//! [DevicePdoConfig::max_mappings], 8 by default) specify a list of sub objects to map to.
 //!
 //! # Zencan Extensions
 //!
@@ -213,6 +298,26 @@ fn default_num_tpdo() -> u8 {
 fn default_true() -> bool {
     true
 }
+fn default_max_mappings() -> u8 {
+    DEFAULT_MAX_MAPPINGS
+}
+
+/// The default value of [`DevicePdoConfig::max_mappings`]
+const DEFAULT_MAX_MAPPINGS: u8 = 8;
+
+/// The values allowed for [`DevicePdoConfig::max_mappings`]
+///
+/// CiA 301 allows at most 0x40 mapping entries per PDO.
+pub(crate) const MAX_MAPPINGS_RANGE: core::ops::RangeInclusive<u8> = 1..=64;
+
+/// The message reported for a `max_mappings` value outside of [`MAX_MAPPINGS_RANGE`]
+pub(crate) fn invalid_max_mappings(value: u8) -> String {
+    format!(
+        "max_mappings is {value}, but must be between {} and {}",
+        MAX_MAPPINGS_RANGE.start(),
+        MAX_MAPPINGS_RANGE.end()
+    )
+}
 
 /// Options for Autostart config
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -225,6 +330,122 @@ pub enum AutoStartConfig {
     Enabled,
     /// Autostart is not supported -- no 0x5000 object will be created
     Unsupported,
+}
+
+/// The CAN frame format a node uses
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameFormat {
+    /// Classic CAN: frames carry up to 8 bytes, and may be remote frames
+    #[default]
+    Classic,
+    /// CAN FD: frames carry up to 64 bytes, and there are no remote frames
+    Fd,
+}
+
+impl FrameFormat {
+    /// The maximum number of data bytes in one frame
+    pub const fn max_len(&self) -> usize {
+        match self {
+            FrameFormat::Classic => zencan_common::can::CLASSIC_MAX_LEN,
+            FrameFormat::Fd => zencan_common::can::FD_MAX_LEN,
+        }
+    }
+}
+
+/// Configuration of the CAN bus interface
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanConfig {
+    /// The frame format used by the node. Defaults to classic CAN.
+    #[serde(default)]
+    pub frame_format: FrameFormat,
+}
+
+fn default_max_active_errors() -> u8 {
+    8
+}
+fn default_history_size() -> u8 {
+    8
+}
+
+/// Configuration of the emergency (EMCY) producer
+///
+/// The presence of an `[emcy]` table in the device config enables EMCY, even if the table is empty.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "EmcyConfigSerializer")]
+pub struct EmcyConfig {
+    /// The size of the table of active errors: how many errors can be active at the same time
+    ///
+    /// Must be at least 1. Defaults to 8.
+    pub max_active_errors: u8,
+    /// The number of records kept in the error history (object 0x1003), which is also the depth of
+    /// the transmit queue of EMCY messages
+    ///
+    /// Must be between 1 and 254. Defaults to 8.
+    pub history_size: u8,
+    /// The default value of the EMCY inhibit time (object 0x1015), in multiples of 100 us
+    ///
+    /// Defaults to 0: no inhibit time.
+    pub inhibit_time: u16,
+}
+
+impl Default for EmcyConfig {
+    fn default() -> Self {
+        Self {
+            max_active_errors: default_max_active_errors(),
+            history_size: default_history_size(),
+            inhibit_time: 0,
+        }
+    }
+}
+
+impl EmcyConfig {
+    /// The largest allowed value of [`history_size`](Self::history_size)
+    pub const MAX_HISTORY_SIZE: u8 = 254;
+
+    /// Check that the sizes are in the supported range
+    ///
+    /// Returns a message describing the problem if they are not.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_active_errors < 1 {
+            return Err("[emcy] max_active_errors must be at least 1".to_string());
+        }
+        if !(1..=Self::MAX_HISTORY_SIZE).contains(&self.history_size) {
+            return Err(format!(
+                "[emcy] history_size must be between 1 and {}, got {}",
+                Self::MAX_HISTORY_SIZE,
+                self.history_size
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Private struct for deserializing the [emcy] section of device config TOML
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmcyConfigSerializer {
+    #[serde(default = "default_max_active_errors")]
+    max_active_errors: u8,
+    #[serde(default = "default_history_size")]
+    history_size: u8,
+    #[serde(default)]
+    inhibit_time: u16,
+}
+
+impl TryFrom<EmcyConfigSerializer> for EmcyConfig {
+    type Error = String;
+
+    fn try_from(value: EmcyConfigSerializer) -> Result<Self, Self::Error> {
+        let config = Self {
+            max_active_errors: value.max_active_errors,
+            history_size: value.history_size,
+            inhibit_time: value.inhibit_time,
+        };
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 /// Represents the configuration parameters for a single PDO
@@ -241,6 +462,8 @@ pub struct PdoDefaultConfig {
     /// Indicates if this PDO is enabled
     pub enabled: bool,
     /// If set, this PDO will not respond to requests
+    ///
+    /// Must be set for CAN FD nodes, as CAN FD has no remote frames.
     #[serde(default)]
     pub rtr_disabled: bool,
     /// List of mapping specifying what sub objects are mapped to this PDO
@@ -275,6 +498,9 @@ struct DevicePdoConfigSerializer {
     #[serde(default = "default_num_tpdo")]
     /// The number of RX PDO slots available in the device. Defaults to 4.
     pub num_rpdo: u8,
+    /// The maximum number of mapping entries per PDO. Defaults to 8.
+    #[serde(default = "default_max_mappings")]
+    pub max_mappings: u8,
 
     /// Map of default configurations for individual TPDOs
     #[serde(default)]
@@ -283,14 +509,20 @@ struct DevicePdoConfigSerializer {
     pub rpdo: PdoDefaultConfigMapSerializer,
 }
 
-impl From<DevicePdoConfigSerializer> for DevicePdoConfig {
-    fn from(value: DevicePdoConfigSerializer) -> Self {
-        Self {
+impl TryFrom<DevicePdoConfigSerializer> for DevicePdoConfig {
+    type Error = String;
+
+    fn try_from(value: DevicePdoConfigSerializer) -> Result<Self, Self::Error> {
+        if !MAX_MAPPINGS_RANGE.contains(&value.max_mappings) {
+            return Err(invalid_max_mappings(value.max_mappings));
+        }
+        Ok(Self {
             num_tpdo: value.num_tpdo,
             num_rpdo: value.num_rpdo,
+            max_mappings: value.max_mappings,
             tpdo_defaults: value.tpdo.0,
             rpdo_defaults: value.rpdo.0,
-        }
+        })
     }
 }
 
@@ -304,6 +536,15 @@ pub struct DevicePdoConfig {
     pub num_tpdo: u8,
     /// The number of RX PDO slots available in the device. Defaults to 4.
     pub num_rpdo: u8,
+    /// The maximum number of mapping entries per PDO, for every PDO of the device. Defaults to 8.
+    ///
+    /// Must be between 1 and 64, the CiA 301 maximum. Mappings are byte-aligned, so 8 entries
+    /// always fill a classic CAN frame; a CAN FD node mapping objects shorter than 8 bytes needs
+    /// more entries to fill a 64-byte frame. Every PDO stores this many entries, so raising it
+    /// costs RAM on every PDO, and lowering it saves some.
+    ///
+    /// The generated module exports this value as `MAX_PDO_MAPPINGS`.
+    pub max_mappings: u8,
 
     /// Map of default configurations for individual TPDOs
     pub tpdo_defaults: HashMap<usize, PdoDefaultConfig>,
@@ -316,6 +557,7 @@ impl Default for DevicePdoConfig {
         Self {
             num_tpdo: default_num_tpdo(),
             num_rpdo: default_num_rpdo(),
+            max_mappings: default_max_mappings(),
             tpdo_defaults: HashMap::new(),
             rpdo_defaults: HashMap::new(),
         }
@@ -368,6 +610,13 @@ pub struct DeviceConfig {
     /// The name describing the type of device (e.g. a model)
     pub device_name: String,
 
+    /// The value of the Device Type object (0x1000)
+    ///
+    /// The low 16 bits are the device profile number, the high 16 bits profile-specific additional
+    /// information. Defaults to 0: no standard device profile.
+    #[serde(default)]
+    pub device_type: u32,
+
     /// Configures support for the AutoStart (0x5000) object and its default value
     ///
     /// Allowed values:
@@ -396,6 +645,17 @@ pub struct DeviceConfig {
 
     /// Configures the identity object on the device
     pub identity: IdentityConfig,
+
+    /// Configures the CAN interface, e.g. to select CAN FD
+    #[serde(default)]
+    pub can: CanConfig,
+
+    /// Enables the emergency (EMCY) producer and configures it
+    ///
+    /// EMCY is enabled by the presence of the `[emcy]` section, even if it is empty. When it is
+    /// absent, no EMCY support is generated.
+    #[serde(default)]
+    pub emcy: Option<EmcyConfig>,
 
     /// Configure PDO settings
     #[serde(default)]
@@ -662,7 +922,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::device_config::{DeviceConfig, LoadError};
+    use crate::device_config::{DeviceConfig, EmcyConfig, LoadError};
     use assertables::assert_contains;
     #[test]
     fn test_duplicate_objects_errors() {
@@ -738,5 +998,126 @@ mod tests {
             "Multiple definitions of sub index 1 on object 0x2000",
             err.to_string().as_str()
         );
+    }
+
+    /// A minimal device config, with the given `[pdos]` section
+    fn config_with_pdos(pdos: &str) -> Result<DeviceConfig, LoadError> {
+        DeviceConfig::load_from_str(&format!(
+            "device_name = \"test\"\n[identity]\nvendor_id = 0\nproduct_code = 1\n\
+             revision_number = 2\n{pdos}\n"
+        ))
+    }
+
+    #[test]
+    fn test_max_mappings_defaults_to_8() {
+        // Without a [pdos] section, with an empty one, and with one setting other fields
+        assert_eq!(8, config_with_pdos("").unwrap().pdos.max_mappings);
+        assert_eq!(8, config_with_pdos("[pdos]").unwrap().pdos.max_mappings);
+        let config = config_with_pdos("[pdos]\nnum_rpdo = 2").unwrap();
+        assert_eq!(8, config.pdos.max_mappings);
+        assert_eq!(8, super::DevicePdoConfig::default().max_mappings);
+    }
+
+    #[test]
+    fn test_max_mappings_is_parsed() {
+        for value in [1, 2, 8, 16, 64] {
+            let config = config_with_pdos(&format!("[pdos]\nmax_mappings = {value}")).unwrap();
+            assert_eq!(value, config.pdos.max_mappings);
+        }
+    }
+
+    #[test]
+    fn test_max_mappings_out_of_range_is_rejected() {
+        for value in [0, 65, 255] {
+            let err = config_with_pdos(&format!("[pdos]\nmax_mappings = {value}")).unwrap_err();
+            assert!(matches!(err, LoadError::TomlParsing { .. }));
+            assert_contains!(
+                err.to_string(),
+                &format!("max_mappings is {value}, but must be between 1 and 64")
+            );
+        }
+        // Not a u8 at all
+        assert!(config_with_pdos("[pdos]\nmax_mappings = 256").is_err());
+        assert!(config_with_pdos("[pdos]\nmax_mappings = -1").is_err());
+    }
+
+    const EMCY_BASE: &str = r#"
+        device_name = "test"
+        [identity]
+        vendor_id = 0
+        product_code = 1
+        revision_number = 2
+    "#;
+
+    fn load_with(extra: &str) -> Result<DeviceConfig, LoadError> {
+        DeviceConfig::load_from_str(&format!("{EMCY_BASE}\n{extra}"))
+    }
+
+    #[test]
+    fn test_emcy_absent_is_none() {
+        assert_eq!(load_with("").unwrap().emcy, None);
+    }
+
+    #[test]
+    fn test_emcy_empty_table_uses_defaults() {
+        let config = load_with("[emcy]").unwrap();
+        assert_eq!(
+            config.emcy,
+            Some(EmcyConfig {
+                max_active_errors: 8,
+                history_size: 8,
+                inhibit_time: 0
+            })
+        );
+        assert_eq!(config.emcy, Some(EmcyConfig::default()));
+    }
+
+    #[test]
+    fn test_emcy_explicit_values() {
+        let config =
+            load_with("[emcy]\nmax_active_errors = 3\nhistory_size = 254\ninhibit_time = 1000")
+                .unwrap();
+        assert_eq!(
+            config.emcy,
+            Some(EmcyConfig {
+                max_active_errors: 3,
+                history_size: 254,
+                inhibit_time: 1000
+            })
+        );
+        // A partial table keeps the defaults of the other keys
+        let config = load_with("[emcy]\nhistory_size = 1").unwrap();
+        assert_eq!(
+            config.emcy,
+            Some(EmcyConfig {
+                history_size: 1,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn test_emcy_unknown_key_rejected() {
+        let err = load_with("[emcy]\nhistory = 4").unwrap_err();
+        assert!(matches!(err, LoadError::TomlParsing { .. }));
+        assert_contains!(err.to_string().as_str(), "unknown field `history`");
+    }
+
+    #[test]
+    fn test_emcy_invalid_sizes_rejected() {
+        for (toml, message) in [
+            (
+                "max_active_errors = 0",
+                "max_active_errors must be at least 1",
+            ),
+            ("history_size = 0", "history_size must be between 1 and 254"),
+            (
+                "history_size = 255",
+                "history_size must be between 1 and 254",
+            ),
+        ] {
+            let err = load_with(&format!("[emcy]\n{toml}")).unwrap_err();
+            assert_contains!(err.to_string().as_str(), message);
+        }
     }
 }

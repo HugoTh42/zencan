@@ -1,0 +1,201 @@
+# A CAN FD node whose PDOs hold up to 64 mapping entries, enough to fill a 64-byte frame with
+# one-byte objects
+device_name = "Example 6 FD mappings"
+hardware_version = "v1.0.0"
+software_version = "v1.0.0"
+autostart = "disabled"
+
+[can]
+frame_format = "fd"
+
+# EMCY together with a non-default number of mapping entries
+[emcy]
+
+[identity]
+vendor_id = 1234
+product_code = 12006
+revision_number = 1
+
+[pdos]
+num_rpdo = 1
+num_tpdo = 1
+# The CiA 301 maximum. The default is 8.
+max_mappings = 64
+
+# A full 64-byte TPDO made of 64 one-byte objects. CAN FD has no remote frames, so RTR must be
+# disabled.
+[pdos.tpdo.0]
+enabled = true
+cob_id = 0x180
+add_node_id = true
+rtr_disabled = true
+transmission_type = 254
+mappings = [
+    { index = 0x2000, sub = 1, size = 8 },
+    { index = 0x2000, sub = 2, size = 8 },
+    { index = 0x2000, sub = 3, size = 8 },
+    { index = 0x2000, sub = 4, size = 8 },
+    { index = 0x2000, sub = 5, size = 8 },
+    { index = 0x2000, sub = 6, size = 8 },
+    { index = 0x2000, sub = 7, size = 8 },
+    { index = 0x2000, sub = 8, size = 8 },
+    { index = 0x2000, sub = 9, size = 8 },
+    { index = 0x2000, sub = 10, size = 8 },
+    { index = 0x2000, sub = 11, size = 8 },
+    { index = 0x2000, sub = 12, size = 8 },
+    { index = 0x2000, sub = 13, size = 8 },
+    { index = 0x2000, sub = 14, size = 8 },
+    { index = 0x2000, sub = 15, size = 8 },
+    { index = 0x2000, sub = 16, size = 8 },
+    { index = 0x2000, sub = 17, size = 8 },
+    { index = 0x2000, sub = 18, size = 8 },
+    { index = 0x2000, sub = 19, size = 8 },
+    { index = 0x2000, sub = 20, size = 8 },
+    { index = 0x2000, sub = 21, size = 8 },
+    { index = 0x2000, sub = 22, size = 8 },
+    { index = 0x2000, sub = 23, size = 8 },
+    { index = 0x2000, sub = 24, size = 8 },
+    { index = 0x2000, sub = 25, size = 8 },
+    { index = 0x2000, sub = 26, size = 8 },
+    { index = 0x2000, sub = 27, size = 8 },
+    { index = 0x2000, sub = 28, size = 8 },
+    { index = 0x2000, sub = 29, size = 8 },
+    { index = 0x2000, sub = 30, size = 8 },
+    { index = 0x2000, sub = 31, size = 8 },
+    { index = 0x2000, sub = 32, size = 8 },
+    { index = 0x2000, sub = 33, size = 8 },
+    { index = 0x2000, sub = 34, size = 8 },
+    { index = 0x2000, sub = 35, size = 8 },
+    { index = 0x2000, sub = 36, size = 8 },
+    { index = 0x2000, sub = 37, size = 8 },
+    { index = 0x2000, sub = 38, size = 8 },
+    { index = 0x2000, sub = 39, size = 8 },
+    { index = 0x2000, sub = 40, size = 8 },
+    { index = 0x2000, sub = 41, size = 8 },
+    { index = 0x2000, sub = 42, size = 8 },
+    { index = 0x2000, sub = 43, size = 8 },
+    { index = 0x2000, sub = 44, size = 8 },
+    { index = 0x2000, sub = 45, size = 8 },
+    { index = 0x2000, sub = 46, size = 8 },
+    { index = 0x2000, sub = 47, size = 8 },
+    { index = 0x2000, sub = 48, size = 8 },
+    { index = 0x2000, sub = 49, size = 8 },
+    { index = 0x2000, sub = 50, size = 8 },
+    { index = 0x2000, sub = 51, size = 8 },
+    { index = 0x2000, sub = 52, size = 8 },
+    { index = 0x2000, sub = 53, size = 8 },
+    { index = 0x2000, sub = 54, size = 8 },
+    { index = 0x2000, sub = 55, size = 8 },
+    { index = 0x2000, sub = 56, size = 8 },
+    { index = 0x2000, sub = 57, size = 8 },
+    { index = 0x2000, sub = 58, size = 8 },
+    { index = 0x2000, sub = 59, size = 8 },
+    { index = 0x2000, sub = 60, size = 8 },
+    { index = 0x2000, sub = 61, size = 8 },
+    { index = 0x2000, sub = 62, size = 8 },
+    { index = 0x2000, sub = 63, size = 8 },
+    { index = 0x2000, sub = 64, size = 8 },
+]
+
+# A full 64-byte RPDO made of 64 one-byte objects
+[pdos.rpdo.0]
+enabled = true
+cob_id = 0x200
+add_node_id = true
+rtr_disabled = true
+transmission_type = 254
+mappings = [
+    { index = 0x2100, sub = 1, size = 8 },
+    { index = 0x2100, sub = 2, size = 8 },
+    { index = 0x2100, sub = 3, size = 8 },
+    { index = 0x2100, sub = 4, size = 8 },
+    { index = 0x2100, sub = 5, size = 8 },
+    { index = 0x2100, sub = 6, size = 8 },
+    { index = 0x2100, sub = 7, size = 8 },
+    { index = 0x2100, sub = 8, size = 8 },
+    { index = 0x2100, sub = 9, size = 8 },
+    { index = 0x2100, sub = 10, size = 8 },
+    { index = 0x2100, sub = 11, size = 8 },
+    { index = 0x2100, sub = 12, size = 8 },
+    { index = 0x2100, sub = 13, size = 8 },
+    { index = 0x2100, sub = 14, size = 8 },
+    { index = 0x2100, sub = 15, size = 8 },
+    { index = 0x2100, sub = 16, size = 8 },
+    { index = 0x2100, sub = 17, size = 8 },
+    { index = 0x2100, sub = 18, size = 8 },
+    { index = 0x2100, sub = 19, size = 8 },
+    { index = 0x2100, sub = 20, size = 8 },
+    { index = 0x2100, sub = 21, size = 8 },
+    { index = 0x2100, sub = 22, size = 8 },
+    { index = 0x2100, sub = 23, size = 8 },
+    { index = 0x2100, sub = 24, size = 8 },
+    { index = 0x2100, sub = 25, size = 8 },
+    { index = 0x2100, sub = 26, size = 8 },
+    { index = 0x2100, sub = 27, size = 8 },
+    { index = 0x2100, sub = 28, size = 8 },
+    { index = 0x2100, sub = 29, size = 8 },
+    { index = 0x2100, sub = 30, size = 8 },
+    { index = 0x2100, sub = 31, size = 8 },
+    { index = 0x2100, sub = 32, size = 8 },
+    { index = 0x2100, sub = 33, size = 8 },
+    { index = 0x2100, sub = 34, size = 8 },
+    { index = 0x2100, sub = 35, size = 8 },
+    { index = 0x2100, sub = 36, size = 8 },
+    { index = 0x2100, sub = 37, size = 8 },
+    { index = 0x2100, sub = 38, size = 8 },
+    { index = 0x2100, sub = 39, size = 8 },
+    { index = 0x2100, sub = 40, size = 8 },
+    { index = 0x2100, sub = 41, size = 8 },
+    { index = 0x2100, sub = 42, size = 8 },
+    { index = 0x2100, sub = 43, size = 8 },
+    { index = 0x2100, sub = 44, size = 8 },
+    { index = 0x2100, sub = 45, size = 8 },
+    { index = 0x2100, sub = 46, size = 8 },
+    { index = 0x2100, sub = 47, size = 8 },
+    { index = 0x2100, sub = 48, size = 8 },
+    { index = 0x2100, sub = 49, size = 8 },
+    { index = 0x2100, sub = 50, size = 8 },
+    { index = 0x2100, sub = 51, size = 8 },
+    { index = 0x2100, sub = 52, size = 8 },
+    { index = 0x2100, sub = 53, size = 8 },
+    { index = 0x2100, sub = 54, size = 8 },
+    { index = 0x2100, sub = 55, size = 8 },
+    { index = 0x2100, sub = 56, size = 8 },
+    { index = 0x2100, sub = 57, size = 8 },
+    { index = 0x2100, sub = 58, size = 8 },
+    { index = 0x2100, sub = 59, size = 8 },
+    { index = 0x2100, sub = 60, size = 8 },
+    { index = 0x2100, sub = 61, size = 8 },
+    { index = 0x2100, sub = 62, size = 8 },
+    { index = 0x2100, sub = 63, size = 8 },
+    { index = 0x2100, sub = 64, size = 8 },
+]
+
+[[objects]]
+index = 0x2000
+parameter_name = "TPDO bytes"
+object_type = "array"
+data_type = "uint8"
+access_type = "rw"
+array_size = 64
+default_value = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+pdo_mapping = "tpdo"
+
+[[objects]]
+index = 0x2100
+parameter_name = "RPDO bytes"
+object_type = "array"
+data_type = "uint8"
+access_type = "rw"
+array_size = 64
+default_value = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+pdo_mapping = "rpdo"
+
+# A two-byte object, so that a mapping of 64 entries can exceed 64 bytes
+[[objects]]
+index = 0x2001
+parameter_name = "TPDO u16"
+object_type = "var"
+data_type = "uint16"
+access_type = "rw"
+pdo_mapping = "tpdo"

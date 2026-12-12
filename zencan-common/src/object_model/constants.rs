@@ -4,6 +4,10 @@
 
 /// Object indices for standard objects
 pub mod object_ids {
+    /// The error register object index
+    pub const ERROR_REGISTER: u16 = 0x1001;
+    /// The pre-defined error field (EMCY error history) object index
+    pub const PREDEFINED_ERROR_FIELD: u16 = 0x1003;
     /// The Device Name object index
     pub const DEVICE_NAME: u16 = 0x1008;
     /// The hardware version object index
@@ -12,6 +16,10 @@ pub mod object_ids {
     pub const SAVE_OBJECTS: u16 = 0x1010;
     /// The software version object index
     pub const SOFTWARE_VERSION: u16 = 0x100A;
+    /// The COB-ID EMCY object index
+    pub const EMCY_COB_ID: u16 = 0x1014;
+    /// The inhibit time EMCY object index
+    pub const EMCY_INHIBIT_TIME: u16 = 0x1015;
     /// The heartbeat producer time object index
     pub const HEARTBEAT_PRODUCER_TIME: u16 = 0x1017;
     /// The identity object index

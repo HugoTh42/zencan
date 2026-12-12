@@ -1,11 +1,11 @@
 //! Message definitions encompassing multiple types of messages
 
-use crate::can::CanMessage;
+use crate::can::{CanId, CanMessage};
 
 use super::{
-    Heartbeat, InvalidNmtStateError, LssRequest, LssResponse, MessageError, NmtCommand, NmtState,
-    SdoRequest, SdoResponse, SyncObject, HEARTBEAT_ID, LSS_REQ_ID, LSS_RESP_ID, NMT_CMD_ID,
-    SYNC_ID,
+    EmcyMessage, Heartbeat, InvalidNmtStateError, LssRequest, LssResponse, MessageError,
+    NmtCommand, NmtState, SdoRequest, SdoResponse, SyncObject, HEARTBEAT_ID, LSS_REQ_ID,
+    LSS_RESP_ID, NMT_CMD_ID, SYNC_ID,
 };
 
 /// An enum representing all of the standard messages
@@ -20,6 +20,7 @@ pub enum ZencanMessage {
     SdoResponse(SdoResponse),
     LssRequest(LssRequest),
     LssResponse(LssResponse),
+    Emcy(EmcyMessage),
 }
 
 impl TryFrom<CanMessage> for ZencanMessage {
@@ -55,6 +56,8 @@ impl TryFrom<CanMessage> for ZencanMessage {
             Ok(ZencanMessage::SdoRequest(req))
         } else if cob_id == SYNC_ID {
             Ok(ZencanMessage::Sync(msg.into()))
+        } else if matches!(cob_id, CanId::Std(0x81..=0xFF)) {
+            Ok(ZencanMessage::Emcy(msg.try_into()?))
         } else if cob_id == LSS_REQ_ID {
             let req: LssRequest = msg
                 .data()
@@ -70,5 +73,61 @@ impl TryFrom<CanMessage> for ZencanMessage {
         } else {
             Err(MessageError::UnrecognizedId { cob_id })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_emcy() {
+        let msg = CanMessage::new(CanId::Std(0x85), &[0x30, 0x81, 0x11, 1, 2, 3, 4, 5]);
+        let decoded = ZencanMessage::try_from(msg).unwrap();
+        match decoded {
+            ZencanMessage::Emcy(emcy) => assert_eq!(
+                emcy,
+                EmcyMessage {
+                    node: 5,
+                    error_code: 0x8130,
+                    error_register: 0x11,
+                    data: [1, 2, 3, 4, 5],
+                }
+            ),
+            other => panic!("Expected EMCY, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_decode_emcy_too_short() {
+        let msg = CanMessage::new(CanId::Std(0x85), &[0x30, 0x81]);
+        assert_eq!(
+            ZencanMessage::try_from(msg).unwrap_err(),
+            MessageError::MessageTooShort
+        );
+    }
+
+    #[test]
+    fn test_sync_still_decoded() {
+        let msg = CanMessage::new(SYNC_ID, &[]);
+        assert!(matches!(
+            ZencanMessage::try_from(msg),
+            Ok(ZencanMessage::Sync(SyncObject { count: None }))
+        ));
+        let msg = CanMessage::new(SYNC_ID, &[3]);
+        assert!(matches!(
+            ZencanMessage::try_from(msg),
+            Ok(ZencanMessage::Sync(SyncObject { count: Some(3) }))
+        ));
+    }
+
+    #[test]
+    fn test_extended_id_not_emcy() {
+        let cob_id = CanId::Extended(0x85);
+        let msg = CanMessage::new(cob_id, &[0x30, 0x81, 0x11, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            ZencanMessage::try_from(msg).unwrap_err(),
+            MessageError::UnrecognizedId { cob_id }
+        );
     }
 }

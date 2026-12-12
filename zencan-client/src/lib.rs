@@ -4,6 +4,7 @@
 //!
 //! - An [SDO client](SdoClient) for reading/writing a node's object dictionary via it's SDO server
 //! - An [LSS master](LssMaster) for discovering and configuring un-configured nodes with IDs
+//! - An [EMCY listener](EmcyListener) for receiving the emergency messages produced by nodes
 //! - A [BusManager] which is intended to be the engine behind an application, such as `zencan-cli`,
 //!   keeping track of nodes, and providing an API for managing them.
 //! - Defining a [NodeConfig](crate::common::node_configuration::NodeConfig) TOML file format, which allows for storing and loading node configuration (primarily
@@ -23,6 +24,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod bus_manager;
+mod emcy_listener;
 mod lss_master;
 pub mod nmt_master;
 mod sdo_client;
@@ -30,6 +32,7 @@ pub use zencan_common as common;
 
 pub use bus_manager::BusManager;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
-pub use common::open_socketcan;
+pub use common::{open_socketcan, open_socketcan_fd};
+pub use emcy_listener::EmcyListener;
 pub use lss_master::{LssError, LssMaster};
 pub use sdo_client::{RawAbortCode, SdoClient, SdoClientError};

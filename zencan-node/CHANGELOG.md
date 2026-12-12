@@ -2,6 +2,102 @@
 
 Human-friendly documentation of releases and what's changed in them for the zencan-node crate.
 
+## Unreleased
+
+### Added
+
+- CAN FD support: nodes exchanging frames of up to 64 bytes, with PDOs of up to 64 bytes. See
+  [docs/canfd.md](../docs/canfd.md).
+  - `CanFdMessage`, the CAN FD frame type (zencan-common), with BRS and ESI flags, and the `CanFrame`
+    trait implemented by `CanMessage` and `CanFdMessage`, with `fd_padded_len` and `TryFrom`
+    conversions between the two.
+  - A `[can] frame_format = "classic" | "fd"` device config setting (zencan-build). The generated
+    module exports the selected frame type as `Frame`. CAN FD PDO defaults may map up to 64 bytes
+    and must set `rtr_disabled = true`, since CAN FD has no remote frames.
+  - `open_socketcan_fd`, a CAN FD socketcan backend (zencan-common, re-exported here).
+  - `ClassicAdapter` (zencan-common), to run classic CAN code such as the zencan-client masters on a
+    CAN FD transport.
+  - The sealed `NodeFrame` trait, implemented for `CanMessage` and `CanFdMessage`, and `PdoBuffer`.
+  - A CAN FD build of the stm32l5-minimal example (`--features fd`).
+
+  CAN FD is selected in the device config rather than with a Cargo feature. A type which is never
+  instantiated costs no RAM or flash, so keeping the two frame types separate is enough to spare
+  classic nodes any cost. Cargo features are unified across the dependency graph, so a feature would
+  have turned every node of a workspace into a 64-byte one as soon as one node used CAN FD. The
+  device config is per node, and already drives code generation.
+- EMCY producer: a node reports errors with CiA 301 emergency messages, on classic CAN and on CAN
+  FD (8-byte frames). See [docs/emcy.md](../docs/emcy.md).
+  - The `emcy` module (`Emcy`, `EmcyStorage`, `EmcyError`, `NoEmcy` and the objects it implements),
+    reached by the application through `NodeState::emcy`.
+  - An `[emcy]` device config section (zencan-build), with `max_active_errors`, `history_size`
+    and `inhibit_time`. It adds the objects 0x1003, 0x1014 and 0x1015, and makes 0x1001 the live
+    error register. A node without the section pays nothing for EMCY.
+  - `EmcyMessage` and the `emcy_code` and `error_register` constants (zencan-common), and
+    `ZencanMessage::Emcy`.
+- The number of mapping entries per PDO is configurable. See
+  [docs/canfd.md](../docs/canfd.md#mapping-entries).
+  - A `max_mappings` setting in the `[pdos]` section of the device config (zencan-build), from 1 to
+    64, 8 by default. The generated module exports it as `MAX_PDO_MAPPINGS`.
+  - `PdoData`, `Pdo`, `PdoCommObject`, `PdoMappingObject`, `NodeMbox`, `NodeState` and `Node` take a
+    const parameter `M`, the number of mapping entries, which defaults to `N_MAPPING_PARAMS` (8), so
+    existing code compiles unchanged. `MAX_MAPPING_PARAMS` (64) is the largest value.
+  - `NodeMbox::new_generic`, to build a mailbox for any `M`. `NodeMbox::new` is for the default.
+  - On `NodeState` and `Node`, `M` comes after the EMCY support parameter:
+    `Node<'a, C, F, E, M>`. Code which names `M` names `E` too, e.g. with the `EmcyState` alias of
+    the generated module.
+
+### Changed
+
+- **Behaviour change:** a PDO mapping entry (subs 1+ of 0x1600+ and 0x1A00+) can only be written
+  while the mapping count (sub 0) is 0. Otherwise the write is refused with abort code 0x06010000
+  (`UnsupportedAccess`). Clients must set the count to 0, write the entries, then write the count,
+  as CiA 301 describes and as zencan-client does. This keeps an accepted mapping within one frame.
+- Stored PDO mappings are restored entries first, then the count. A stored mapping which exceeds
+  one frame is restored with a count of 0 instead of being truncated when sent.
+- **Breaking:** `DevicePdoConfig` (zencan-build) has a new public field `max_mappings`. Struct
+  literals must set it, e.g. with `..Default::default()`.
+- The mapping objects 0x1600+ and 0x1A00+ declare `max_mappings` sub objects, instead of 64 of which
+  only 8 could be used. A sub index above `max_mappings` now gives `NoSuchSubIndex`, and a mapping
+  count above it `PdoTooLong`.
+- `NodeMbox`, `Node`, `NodeState`, `Pdo`, `PdoData`, `PdoCommObject` and `PdoMappingObject` take a
+  frame type parameter, and the CAN transport traits (`CanSender`, `CanReceiver`, `AsyncCanSender`,
+  `AsyncCanReceiver`, `CanSendError`) take a frame type parameter. All default to `CanMessage`, so
+  classic CAN code is unaffected.
+- **Breaking:** `PdoData::buffered_value` holds a `PdoBuffer<8>` instead of a
+  `heapless::Vec<u8, 8>` for classic CAN. It dereferences to the payload bytes as before, and saves
+  4 bytes of RAM per PDO.
+- **Breaking:** `PdoData::new()` constructs classic CAN storage only; `PdoData::default()` is
+  generic over the frame type.
+- **Breaking:** `DeviceConfig` (zencan-build) has a new `can` field.
+- `NodeState` and `Node` take an EMCY support type parameter, which defaults to `NoEmcy`. Existing
+  code is unaffected, and a node without EMCY pays nothing for it.
+- `Node::process` decodes NMT commands directly, which removes decoders which were unused from node
+  binaries.
+- **Breaking:** `DeviceConfig` (zencan-build) has a new `emcy` field.
+- **Breaking:** `ZencanMessage` (zencan-common) has a new `Emcy` variant, and frames with the IDs
+  0x81 to 0xFF now decode as EMCY messages.
+- TPDOs are read straight into their payload buffer, without an intermediate stack array.
+- The SDO server mailbox and `BlockSegment` parsing accept frames longer than 8 bytes, using the
+  first 8, so that SDO messages padded in CAN FD frames are understood.
+- zencan-common requires tokio 1.53.3 or later, for `AsyncFd::register`.
+
+### Fixed
+
+- A PDO mapping count whose entries exceed one frame (8 bytes for classic CAN, 64 for CAN FD) is
+  refused with abort code 0x06040042 (`PdoTooLong`) when written, instead of being accepted and
+  truncated when sent. So is a mapping count above the number of entries the PDO has room for.
+  Writing an empty value to sub 0 of a PDO mapping object no longer panics.
+- Three panics which an SDO client could trigger: a block upload sub-block refused twice in a row,
+  the block upload of an empty value, and a read of a PDO mapping entry from an offset above 4.
+- A block upload sub-block which the client asks for again is sent again, and the transfer then
+  continues after it. It used to be sent a third time, with a CRC which counted it twice.
+- With EMCY support, object 0x1014 read right after boot-up gives `0x80 + node ID`, instead of
+  0x80 until the next call of `Node::process`.
+- Receiving an RPDO whose mapping count covers an entry which was never written no longer panics.
+  The set entries before it are stored and passed to `Callbacks::pdo_received`.
+- Deprecation warning from tokio 1.53.3 in the socketcan backend (`AsyncFd::new`).
+- Broken intra-doc links.
+
 ## v0.0.5 - 2026-09-04
 
 ### Added

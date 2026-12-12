@@ -34,6 +34,32 @@ impl ObjectGenerator for SystemObjectGenerator {
                 initializer = quote!(StorageCommandObject::new(node_state.storage_context()));
                 reset = Some(quote!(reset_object()));
             }
+            SystemObjectKind::ErrorRegister => {
+                object_type = quote!(zencan_node::emcy::ErrorRegisterObject);
+                initializer = quote!(zencan_node::emcy::ErrorRegisterObject::new(
+                    node_state.emcy()
+                ));
+                reset = None;
+            }
+            SystemObjectKind::ErrorHistory => {
+                object_type = quote!(zencan_node::emcy::ErrorHistoryObject);
+                initializer = quote!(zencan_node::emcy::ErrorHistoryObject::new(
+                    node_state.emcy()
+                ));
+                reset = None;
+            }
+            SystemObjectKind::EmcyCobId => {
+                object_type = quote!(zencan_node::emcy::EmcyCobIdObject);
+                initializer = quote!(zencan_node::emcy::EmcyCobIdObject::new(node_state.emcy()));
+                reset = Some(quote!(reset_object()));
+            }
+            SystemObjectKind::EmcyInhibitTime => {
+                object_type = quote!(zencan_node::emcy::EmcyInhibitTimeObject);
+                initializer = quote!(zencan_node::emcy::EmcyInhibitTimeObject::new(
+                    node_state.emcy()
+                ));
+                reset = Some(quote!(reset_object()));
+            }
             SystemObjectKind::Identity {
                 vendor,
                 product,
@@ -73,7 +99,7 @@ impl ObjectGenerator for SystemObjectGenerator {
                 } else {
                     quote!(PdoCommObject)
                 };
-                object_type = quote!(#ty<'static>);
+                object_type = quote!(#ty<'static, Frame>);
                 initializer = quote!(#ty::new(&#pdos[#number]));
                 // PDO reset has special handling in codegen
                 reset = None;

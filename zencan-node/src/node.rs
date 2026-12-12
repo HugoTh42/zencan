@@ -1,24 +1,25 @@
 //! Implements the core Node object
 //!
 
-use core::{convert::Infallible, sync::atomic::Ordering};
+use core::{convert::Infallible, marker::PhantomData, sync::atomic::Ordering};
 
 use zencan_common::{
     can::{CanId, CanMessage},
     object_model::object_ids,
     protocol::{
-        Heartbeat, LssIdentity, NmtCommandSpecifier, NmtState, SyncObject, ZencanMessage,
-        LSS_RESP_ID,
+        Heartbeat, LssIdentity, NmtCommand, NmtCommandSpecifier, NmtState, SyncObject, LSS_RESP_ID,
     },
     AtomicCell, NodeId,
 };
 
 use crate::{
+    emcy::{EmcySupport, NoEmcy},
     lss_slave::{LssConfig, LssSlave},
+    node_frame::NodeFrame,
     node_mbox::NodeMbox,
     node_state::NmtStateAccess as _,
     object_dict::{ODEntry, ObjectDictionary, ObjectLookup},
-    pdo::{MappingEntry, N_MAPPING_PARAMS},
+    pdo::{MappingEntry, Pdo, N_MAPPING_PARAMS},
     sdo_server::SdoServer,
     NodeState,
 };
@@ -103,6 +104,133 @@ impl<'a> Callbacks<'a> {
     }
 }
 
+/// Events which a [`Node`] reports to the application
+///
+/// Every method has an empty default, so an implementation only overrides the events it handles.
+/// [`Callbacks`] implements it from a set of optional closures, and `()` implements it with no
+/// callbacks at all.
+///
+/// A [`Node`] is `Send` when its callbacks are, so it can be built in one context and run in
+/// another, e.g. moved into an RTIC task. [`Callbacks`] holds plain closure references and is not
+/// `Send`; implement this trait on a `Send` type, or use `()`, for that.
+pub trait NodeCallbacks {
+    /// Whether [`store_node_config`](Self::store_node_config) is implemented
+    ///
+    /// The node only accepts the LSS StoreConfiguration command when it is.
+    fn store_node_config_supported(&self) -> bool {
+        false
+    }
+
+    /// Store node config to flash; see [`Callbacks::store_node_config`]
+    fn store_node_config(&mut self, _node_id: NodeId) {}
+
+    /// Whether [`store_objects`](Self::store_objects) is implemented
+    ///
+    /// The node only accepts the object save command when it is.
+    fn store_objects_supported(&self) -> bool {
+        false
+    }
+
+    /// Store object data to persistent flash; see [`Callbacks::store_objects`]
+    fn store_objects(
+        &mut self,
+        _reader: &mut dyn embedded_io::Read<Error = Infallible>,
+        _len: usize,
+    ) {
+    }
+
+    /// The RESET_APP NMT state has been entered; see [`Callbacks::reset_app`]
+    fn reset_app(&mut self, _od: &[ODEntry<'static>]) {}
+
+    /// The RESET_COMMS NMT state has been entered; see [`Callbacks::reset_comms`]
+    fn reset_comms(&mut self, _od: &[ODEntry<'static>]) {}
+
+    /// The node is entering OPERATIONAL state
+    fn enter_operational(&mut self, _od: &[ODEntry<'static>]) {}
+
+    /// The node is entering the STOPPED state
+    fn enter_stopped(&mut self, _od: &[ODEntry<'static>]) {}
+
+    /// The node is entering the PRE-OPERATIONAL state
+    fn enter_preoperational(&mut self, _od: &[ODEntry<'static>]) {}
+
+    /// The node has received a SYNC object
+    fn sync_received(&mut self, _sync: SyncObject) {}
+
+    /// The node has received a PDO
+    fn pdo_received(&mut self, _pdo: u8, _mapping: &[MappingEntry<'static>]) {}
+}
+
+impl NodeCallbacks for () {}
+
+impl NodeCallbacks for Callbacks<'_> {
+    fn store_node_config_supported(&self) -> bool {
+        self.store_node_config.is_some()
+    }
+
+    fn store_node_config(&mut self, node_id: NodeId) {
+        if let Some(cb) = &mut self.store_node_config {
+            cb(node_id)
+        }
+    }
+
+    fn store_objects_supported(&self) -> bool {
+        self.store_objects.is_some()
+    }
+
+    fn store_objects(
+        &mut self,
+        reader: &mut dyn embedded_io::Read<Error = Infallible>,
+        len: usize,
+    ) {
+        if let Some(cb) = &mut self.store_objects {
+            cb(reader, len)
+        }
+    }
+
+    fn reset_app(&mut self, od: &[ODEntry<'static>]) {
+        if let Some(cb) = &mut self.reset_app {
+            cb(od)
+        }
+    }
+
+    fn reset_comms(&mut self, od: &[ODEntry<'static>]) {
+        if let Some(cb) = &mut self.reset_comms {
+            cb(od)
+        }
+    }
+
+    fn enter_operational(&mut self, od: &[ODEntry<'static>]) {
+        if let Some(cb) = &mut self.enter_operational {
+            cb(od)
+        }
+    }
+
+    fn enter_stopped(&mut self, od: &[ODEntry<'static>]) {
+        if let Some(cb) = &mut self.enter_stopped {
+            cb(od)
+        }
+    }
+
+    fn enter_preoperational(&mut self, od: &[ODEntry<'static>]) {
+        if let Some(cb) = &mut self.enter_preoperational {
+            cb(od)
+        }
+    }
+
+    fn sync_received(&mut self, sync: SyncObject) {
+        if let Some(cb) = &mut self.sync_received {
+            cb(sync)
+        }
+    }
+
+    fn pdo_received(&mut self, pdo: u8, mapping: &[MappingEntry<'static>]) {
+        if let Some(cb) = &mut self.pdo_received {
+            cb(pdo, mapping)
+        }
+    }
+}
+
 fn read_identity(od: &[ODEntry<'static>]) -> Option<LssIdentity> {
     let obj = od.find_object(object_ids::IDENTITY)?;
     let vendor_id = obj.read_u32(1).ok()?;
@@ -137,25 +265,42 @@ fn read_autostart(od: &dyn ObjectLookup<'_>) -> Option<bool> {
 /// down communication to your node. It is recommended to register a callback using
 /// [`NodeMbox::set_process_notify_callback`], and use this callback to trigger an immediate call to
 /// process, e.g. by waking a task or signaling the processing thread.
+///
+/// `C` receives the events the node reports: see [`NodeCallbacks`]. `F` is the CAN frame type
+/// exchanged with the driver through the [`NodeMbox`]: [`CanMessage`] (classic CAN, the default) or
+/// [`CanFdMessage`](zencan_common::can::CanFdMessage) (CAN FD). `E` is the EMCY support of the node,
+/// taken from its [`NodeState`]: [`NoEmcy`] (the default) for a node which does not produce EMCY
+/// messages, which costs nothing, or [`Emcy`](crate::emcy::Emcy) for a node which has EMCY enabled
+/// in its device config. [`Node::process`] then sends the EMCY messages for the errors the
+/// application raises and clears; see the [`emcy`](crate::emcy) module. `M` is the number of
+/// mapping entries of the node's PDOs, [`N_MAPPING_PARAMS`] by default. `F`, `E` and `M` are those
+/// of the [`NodeMbox`] and [`NodeState`] the node is created with.
 #[allow(missing_debug_implementations)]
-pub struct Node<'a> {
+pub struct Node<
+    'a,
+    C = Callbacks<'a>,
+    F: NodeFrame = CanMessage,
+    E: EmcySupport = NoEmcy,
+    const M: usize = N_MAPPING_PARAMS,
+> {
     node_id: NodeId,
     sdo_server: SdoServer<'static>,
     lss_slave: LssSlave,
     message_count: u32,
     od: &'static dyn ObjectDictionary<'static>,
-    mbox: &'static NodeMbox,
-    state: &'static NodeState<'static>,
+    mbox: &'static NodeMbox<F, M>,
+    state: &'static NodeState<'static, F, E, M>,
     reassigned_node_id: Option<NodeId>,
     next_heartbeat_time_us: u64,
     heartbeat_period_ms: u16,
     auto_start: bool,
     last_process_time_us: u64,
-    callbacks: Callbacks<'a>,
+    callbacks: C,
     transmit_flag: bool,
+    _callbacks_lifetime: PhantomData<&'a ()>,
 }
 
-impl<'a> Node<'a> {
+impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C, F, E, M> {
     /// Create a new [`Node`]
     ///
     /// # Arguments
@@ -166,9 +311,9 @@ impl<'a> Node<'a> {
     /// * `od` - The `OD_TABLE` object containing the object dictionary created by `zencan-build`
     pub fn new(
         node_id: NodeId,
-        callbacks: Callbacks<'a>,
-        mbox: &'static NodeMbox,
-        state: &'static NodeState<'static>,
+        callbacks: C,
+        mbox: &'static NodeMbox<F, M>,
+        state: &'static NodeState<'static, F, E, M>,
         od: &'static dyn ObjectDictionary,
     ) -> Self {
         let message_count = 0;
@@ -184,7 +329,7 @@ impl<'a> Node<'a> {
         state
             .storage_context()
             .store_supported
-            .store(callbacks.store_objects.is_some(), Ordering::Relaxed);
+            .store(callbacks.store_objects_supported(), Ordering::Relaxed);
 
         let heartbeat_period_ms = read_heartbeat_period(od).unwrap_or(0);
         let next_heartbeat_time_us = 0;
@@ -211,6 +356,7 @@ impl<'a> Node<'a> {
             auto_start,
             last_process_time_us,
             transmit_flag,
+            _callbacks_lifetime: PhantomData,
         };
 
         node.reset_app();
@@ -242,6 +388,9 @@ impl<'a> Node<'a> {
     ///
     /// A boolean indicating if objects were updated. This will be true when an SDO download has
     /// been completed, or when one or more RPDOs have been received.
+    // Node is generic over its callbacks, so process is compiled in the application crate, where
+    // inlining it into the caller grows the binary.
+    #[inline(never)]
     pub fn process(&mut self, now_us: u64) -> bool {
         let elapsed = (now_us - self.last_process_time_us) as u32;
         self.last_process_time_us = now_us;
@@ -257,7 +406,8 @@ impl<'a> Node<'a> {
             self.reset_comm();
         }
 
-        if self.nmt_state() == NmtState::Bootup {
+        let booting = self.nmt_state() == NmtState::Bootup;
+        if booting {
             // Set state before calling boot_up, so the heartbeat state is correct
             self.enter_preoperational();
             self.boot_up();
@@ -289,14 +439,20 @@ impl<'a> Node<'a> {
             .swap(false, Ordering::Relaxed)
         {
             // If the flag is set, and the user has provided a callback, call it
-            if let Some(cb) = &mut self.callbacks.store_objects {
-                crate::persist::serialize(self.od.od_table(), *cb);
+            if self.callbacks.store_objects_supported() {
+                let callbacks = &mut self.callbacks;
+                crate::persist::serialize(self.od.od_table(), &mut |reader, len| {
+                    callbacks.store_objects(reader, len)
+                });
             }
         }
 
         // Process NMT
         if let Some(msg) = self.mbox.read_nmt_mbox() {
-            if let Ok(ZencanMessage::NmtCommand(cmd)) = msg.try_into() {
+            // The mailbox only holds frames with the NMT command ID. They are decoded as such
+            // rather than through `ZencanMessage`, which would link the decoders of every other
+            // message type into the node.
+            if let Ok(cmd) = NmtCommand::try_from(msg) {
                 self.message_count += 1;
                 // We cannot respond to NMT commands if we do not have a valid node ID
 
@@ -316,9 +472,7 @@ impl<'a> Node<'a> {
                 info!("LSS Slave Event: {:?}", event);
                 match event {
                     crate::lss_slave::LssEvent::StoreConfiguration => {
-                        if let Some(cb) = &mut self.callbacks.store_node_config {
-                            (cb)(self.node_id)
-                        }
+                        self.callbacks.store_node_config(self.node_id)
                     }
                     crate::lss_slave::LssEvent::ActivateBitTiming {
                         table: _,
@@ -338,6 +492,36 @@ impl<'a> Node<'a> {
             // time because we have not been configured
             if self.next_heartbeat_time_us < now_us {
                 self.next_heartbeat_time_us = now_us;
+            }
+        }
+
+        // Send the EMCY messages of the errors raised or cleared by the application. Without EMCY
+        // support this is compiled out, arguments included. Nothing is sent by the call which
+        // boots the node: the EMCY ID has a higher priority than the boot-up message, and would
+        // overtake it in the transmit queue.
+        if E::ENABLED {
+            let mbox = self.mbox;
+            // Passing Bootup on that call sends nothing, but lets the producer learn the node ID,
+            // which the default value of object 0x1014 depends on
+            let nmt_state = if booting {
+                NmtState::Bootup
+            } else {
+                self.nmt_state()
+            };
+            let sent = self
+                .state
+                .emcy()
+                .process(
+                    self.node_id,
+                    nmt_state,
+                    now_us,
+                    &mut |msg| match F::try_from(msg) {
+                        Ok(msg) => mbox.queue_transmit_message(msg).is_ok(),
+                        Err(_) => false,
+                    },
+                );
+            if sent {
+                self.transmit_flag = true;
             }
         }
 
@@ -379,15 +563,14 @@ impl<'a> Node<'a> {
                 }
                 if let Some(new_data) = rpdo.data.buffered_value.take() {
                     rpdo.store_pdo_data(&new_data);
-                    if let Some(cb) = &mut self.callbacks.pdo_received {
-                        let mapping: heapless::Vec<MappingEntry<'a>, N_MAPPING_PARAMS> =
-                            rpdo.data.mapping_params[..rpdo.data.valid_maps.load().into()]
-                                .iter()
-                                .map(AtomicCell::load)
-                                .map(|entry| entry.try_get_valid_entry().unwrap())
-                                .collect();
-
-                        (*cb)(i as u8, mapping.as_slice());
+                    // The copy of the mappings made for the callback grows with M. Nodes with more
+                    // mapping entries than the default make it out of line, so that it is only on
+                    // the stack during the callback. Nodes with the default keep it inline, which
+                    // is smaller on thumbv6m.
+                    if M > N_MAPPING_PARAMS {
+                        self.notify_pdo_received_outlined(i as u8, rpdo);
+                    } else {
+                        self.notify_pdo_received(i as u8, rpdo);
                     }
                     update_flag = true;
                 }
@@ -401,10 +584,8 @@ impl<'a> Node<'a> {
             self.nmt_state(),
             NmtState::Operational | NmtState::PreOperational
         ) {
-            if let Some(cb) = &mut self.callbacks.sync_received {
-                if let Some(obj) = sync {
-                    (*cb)(obj);
-                }
+            if let Some(obj) = sync {
+                self.callbacks.sync_received(obj);
             }
         }
 
@@ -413,6 +594,25 @@ impl<'a> Node<'a> {
         }
 
         update_flag
+    }
+
+    /// Report a received RPDO, with its active mappings, to the callbacks
+    #[inline(always)]
+    fn notify_pdo_received(&mut self, index: u8, rpdo: &Pdo<'static, F, M>) {
+        // The count may cover entries which were never written. Like store_pdo_data, stop at the
+        // first of them.
+        let mapping: heapless::Vec<MappingEntry<'static>, M> = rpdo.data.mapping_params
+            [..rpdo.data.valid_maps.load().into()]
+            .iter()
+            .map(AtomicCell::load)
+            .map_while(|entry| entry.try_get_valid_entry())
+            .collect();
+        self.callbacks.pdo_received(index, mapping.as_slice());
+    }
+
+    #[inline(never)]
+    fn notify_pdo_received_outlined(&mut self, index: u8, rpdo: &Pdo<'static, F, M>) {
+        self.notify_pdo_received(index, rpdo);
     }
 
     fn handle_nmt_command(&mut self, cmd: NmtCommandSpecifier) {
@@ -461,28 +661,24 @@ impl<'a> Node<'a> {
     fn send_message(&mut self, msg: CanMessage) {
         self.transmit_flag = true;
         // TODO: return  the error, and then handle it everywhere
-        self.mbox.queue_transmit_message(msg).ok();
+        if let Ok(msg) = F::try_from(msg) {
+            self.mbox.queue_transmit_message(msg).ok();
+        }
     }
 
     fn enter_operational(&mut self) {
         self.state.set_nmt_state(NmtState::Operational);
-        if let Some(cb) = &mut self.callbacks.enter_operational {
-            (*cb)(self.od.od_table());
-        }
+        self.callbacks.enter_operational(self.od.od_table());
     }
 
     fn enter_stopped(&mut self) {
         self.state.set_nmt_state(NmtState::Stopped);
-        if let Some(cb) = &mut self.callbacks.enter_stopped {
-            (*cb)(self.od.od_table());
-        }
+        self.callbacks.enter_stopped(self.od.od_table());
     }
 
     fn enter_preoperational(&mut self) {
         self.state.set_nmt_state(NmtState::PreOperational);
-        if let Some(cb) = &mut self.callbacks.enter_preoperational {
-            (*cb)(self.od.od_table());
-        }
+        self.callbacks.enter_preoperational(self.od.od_table());
     }
 
     fn reset_object_values(&self, scope: crate::ResetScope) {
@@ -510,9 +706,7 @@ impl<'a> Node<'a> {
         self.reset_object_values(crate::ResetScope::Application);
         self.state.set_nmt_state(NmtState::Bootup);
 
-        if let Some(reset_app_cb) = &mut self.callbacks.reset_app {
-            (*reset_app_cb)(self.od.od_table());
-        }
+        self.callbacks.reset_app(self.od.od_table());
         self.finish_reset();
     }
 
@@ -522,9 +716,7 @@ impl<'a> Node<'a> {
 
         self.state.set_nmt_state(NmtState::Bootup);
 
-        if let Some(reset_comms_cb) = &mut self.callbacks.reset_comms {
-            (*reset_comms_cb)(self.od.od_table());
-        }
+        self.callbacks.reset_comms(self.od.od_table());
         self.finish_reset();
     }
 
@@ -533,7 +725,7 @@ impl<'a> Node<'a> {
         self.lss_slave.update_config(LssConfig {
             identity: read_identity(self.od.od_table()).unwrap_or_default(),
             node_id: self.node_id,
-            store_supported: self.callbacks.store_node_config.is_some(),
+            store_supported: self.callbacks.store_node_config_supported(),
         });
 
         if let NodeId::Configured(node_id) = self.node_id {
@@ -560,21 +752,35 @@ impl<'a> Node<'a> {
     }
 }
 
+// A node is built in one context and often run in another, so it must be `Send` when its
+// callbacks are.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Node<'static, ()>>();
+    assert_send::<Node<'static, (), CanMessage, crate::emcy::Emcy<'static>>>();
+};
+
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
     use zencan_common::{
-        can::CanMessage,
+        can::{CanFdMessage, CanFrame, CanId, CanMessage},
         object_model::ObjectCode,
-        protocol::{NmtCommand, NmtCommandSpecifier, NmtState, NodeId},
+        protocol::{
+            emcy_code, error_register, EmcyMessage, NmtCommand, NmtCommandSpecifier, NmtState,
+            NodeId, ZencanMessage,
+        },
     };
 
     use crate::{
+        emcy::{Emcy, EmcyStorage, NoEmcy},
         object_dict::{
             ODEntry, ObjectAccess, ObjectDictionary, ObjectLookup, ProvidesSubObjects,
             ScalarFieldU8, SubInfo, SubObjectAccess,
         },
         priority_queue::PriorityQueue,
-        Callbacks, Node, NodeMbox, NodeState,
+        Callbacks, Node, NodeCallbacks, NodeMbox, NodeState,
     };
 
     struct AutoStartObject {
@@ -682,5 +888,391 @@ mod tests {
 
         node.process(0);
         assert_eq!(NmtState::PreOperational, node.nmt_state());
+    }
+
+    /// Build a node with an EMCY producer on the frame type `F`, with an empty object dictionary
+    fn emcy_node<F: crate::NodeFrame>(
+        node_id: NodeId,
+    ) -> (
+        Node<'static, (), F, Emcy<'static>>,
+        &'static NodeMbox<F>,
+        &'static Emcy<'static>,
+    ) {
+        let od = Box::leak(Box::new(TestOd { entries: &[] }));
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, F>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new(&[], &[], tx_queue, sdo_buffer)));
+        let storage = Box::leak(Box::new(EmcyStorage::<4, 4>::new()));
+        let state = Box::leak(Box::new(NodeState::with_emcy(
+            &[],
+            &[],
+            Emcy::new(storage, 0),
+        )));
+        let node = Node::new(node_id, (), mbox, state, od);
+        (node, mbox, state.emcy())
+    }
+
+    #[test]
+    fn test_node_sends_emcy() {
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
+
+        // An error raised before the node has booted is reported after the boot-up message, by the
+        // process call which follows the one which boots the node
+        emcy.raise(
+            emcy_code::TEMPERATURE | 0x01,
+            error_register::TEMPERATURE,
+            [1, 2, 3, 4, 5],
+        )
+        .unwrap();
+        node.process(0);
+        assert_eq!(NmtState::PreOperational, node.nmt_state());
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x705), &[0x7F]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+        node.process(100);
+        let mut frames = Vec::new();
+        while let Some(msg) = mbox.next_transmit_message() {
+            frames.push(msg);
+        }
+        assert_eq!(
+            frames,
+            [CanMessage::new(
+                CanId::Std(0x85),
+                &[0x01, 0x40, 0x09, 1, 2, 3, 4, 5]
+            )]
+        );
+        match ZencanMessage::try_from(frames[0]).unwrap() {
+            ZencanMessage::Emcy(msg) => assert_eq!(
+                msg,
+                EmcyMessage {
+                    node: 5,
+                    error_code: 0x4001,
+                    error_register: 0x09,
+                    data: [1, 2, 3, 4, 5],
+                }
+            ),
+            other => panic!("Expected EMCY, got {other:?}"),
+        }
+
+        // Nothing more until the error is cleared
+        node.process(1000);
+        assert_eq!(mbox.next_transmit_message(), None);
+        assert!(emcy.clear(emcy_code::TEMPERATURE | 0x01));
+        node.process(2000);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x85), &[0; 8]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_node_notifies_emcy_transmission() {
+        static NOTIFIED: AtomicUsize = AtomicUsize::new(0);
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
+        mbox.set_transmit_notify_callback(&|| {
+            NOTIFIED.fetch_add(1, Ordering::Relaxed);
+        });
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+        let notified = NOTIFIED.load(Ordering::Relaxed);
+
+        node.process(1);
+        assert_eq!(NOTIFIED.load(Ordering::Relaxed), notified);
+        emcy.raise(0x1000, 0, [0; 5]).unwrap();
+        node.process(2);
+        assert_eq!(NOTIFIED.load(Ordering::Relaxed), notified + 1);
+    }
+
+    #[test]
+    fn test_node_keeps_emcy_while_transmit_queue_is_full() {
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::new(5).unwrap());
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+
+        // Fill the transmit queue of 4 frames, with frames of a higher priority
+        for i in 0..4 {
+            mbox.queue_transmit_message(CanMessage::new(CanId::Std(0x10), &[i]))
+                .unwrap();
+        }
+        emcy.raise(0x1000, 0, [0; 5]).unwrap();
+        emcy.raise(0x1001, 0, [0; 5]).unwrap();
+        node.process(1);
+        for _ in 0..3 {
+            assert_eq!(mbox.next_transmit_message().unwrap().id(), CanId::Std(0x10));
+        }
+        // There is room for three frames now: both EMCY frames go out, in order
+        node.process(2);
+        assert_eq!(mbox.next_transmit_message().unwrap().id(), CanId::Std(0x10));
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(
+                CanId::Std(0x85),
+                &[0x00, 0x10, 0x01, 0, 0, 0, 0, 0]
+            ))
+        );
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(
+                CanId::Std(0x85),
+                &[0x01, 0x10, 0x01, 0, 0, 0, 0, 0]
+            ))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_node_holds_emcy_until_configured_and_started() {
+        let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::Unconfigured);
+        emcy.raise(0x1000, 0, [0; 5]).unwrap();
+        node.process(0);
+        assert_eq!(mbox.next_transmit_message(), None);
+
+        // The node gets an ID: it boots, and the EMCY goes out on the matching COB-ID on the call
+        // after the one which sends the boot-up message
+        node.set_node_id(NodeId::new(9).unwrap());
+        node.process(1);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x709), &[0x7F]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+        node.process(1);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(
+                CanId::Std(0x89),
+                &[0x00, 0x10, 0x01, 0, 0, 0, 0, 0]
+            ))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+
+        // Nothing is sent while stopped
+        mbox.store_message(
+            NmtCommand {
+                cs: NmtCommandSpecifier::Stop,
+                node: 9,
+            }
+            .into(),
+        )
+        .unwrap();
+        node.process(2);
+        assert_eq!(NmtState::Stopped, node.nmt_state());
+        emcy.clear(0x1000);
+        node.process(3);
+        assert_eq!(mbox.next_transmit_message(), None);
+
+        mbox.store_message(
+            NmtCommand {
+                cs: NmtCommandSpecifier::Start,
+                node: 9,
+            }
+            .into(),
+        )
+        .unwrap();
+        node.process(4);
+        assert_eq!(
+            mbox.next_transmit_message(),
+            Some(CanMessage::new(CanId::Std(0x89), &[0; 8]))
+        );
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_fd_node_sends_emcy_as_8_byte_fd_frame() {
+        let (mut node, mbox, emcy) = emcy_node::<CanFdMessage>(NodeId::new(5).unwrap());
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+
+        emcy.raise(emcy_code::VOLTAGE, error_register::VOLTAGE, [1, 2, 3, 4, 5])
+            .unwrap();
+        node.process(1);
+        let frame: CanFdMessage = mbox.next_transmit_message().unwrap();
+        assert_eq!(frame.id(), CanId::Std(0x85));
+        assert_eq!(frame.data(), [0x00, 0x30, 0x05, 1, 2, 3, 4, 5]);
+        assert_eq!(frame.len(), 8);
+        assert_eq!(frame.on_wire_len(), 8);
+        assert_eq!(mbox.next_transmit_message(), None);
+    }
+
+    #[test]
+    fn test_node_state_without_emcy_has_no_overhead() {
+        use core::mem::size_of;
+        // NodeState and Node are no bigger than the same structs without the `emcy` field: the
+        // field is a zero sized type
+        assert_eq!(size_of::<NoEmcy>(), 0);
+        assert!(
+            size_of::<NodeState<'static>>()
+                < size_of::<NodeState<'static, CanMessage, Emcy<'static>>>()
+        );
+        assert_eq!(
+            size_of::<Node<'static, ()>>(),
+            size_of::<Node<'static, (), CanMessage, Emcy<'static>>>()
+        );
+        let state: &'static NodeState<'static> = Box::leak(Box::new(NodeState::new(&[], &[])));
+        let _: &NoEmcy = state.emcy();
+    }
+
+    /// Records the events a node reports, as an application's own callbacks type would
+    #[derive(Default)]
+    struct EventRecorder {
+        events: Vec<&'static str>,
+    }
+
+    impl NodeCallbacks for EventRecorder {
+        fn reset_app(&mut self, _od: &[ODEntry<'static>]) {
+            self.events.push("reset_app");
+        }
+
+        fn enter_operational(&mut self, _od: &[ODEntry<'static>]) {
+            self.events.push("enter_operational");
+        }
+
+        fn enter_preoperational(&mut self, _od: &[ODEntry<'static>]) {
+            self.events.push("enter_preoperational");
+        }
+    }
+
+    #[test]
+    fn test_node_calls_custom_callbacks() {
+        let object5000 = Box::leak(Box::new(AutoStartObject::new(1)));
+        let entries = Box::leak(Box::new([ODEntry {
+            index: 0x5000,
+            object: object5000,
+        }]));
+        let od = Box::leak(Box::new(TestOd { entries }));
+
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, CanMessage>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new(&[], &[], tx_queue, sdo_buffer)));
+        let state = Box::leak(Box::new(NodeState::new(&[], &[])));
+
+        let mut node = Node::new(
+            NodeId::new(1).unwrap(),
+            EventRecorder::default(),
+            mbox,
+            state,
+            od,
+        );
+        node.process(0);
+
+        mbox.store_message(
+            NmtCommand {
+                cs: NmtCommandSpecifier::ResetApp,
+                node: 1,
+            }
+            .into(),
+        )
+        .unwrap();
+        node.process(0);
+        node.process(0);
+
+        assert_eq!(
+            node.callbacks.events,
+            [
+                "reset_app",
+                "enter_preoperational",
+                "enter_operational",
+                "reset_app",
+                "enter_preoperational",
+            ]
+        );
+    }
+
+    /// Records the RPDOs a node reports, as (PDO number, mapped (index, sub, length))
+    #[derive(Default)]
+    struct PdoRecorder {
+        received: Vec<(u8, Vec<(u16, u8, u8)>)>,
+    }
+
+    impl NodeCallbacks for PdoRecorder {
+        fn pdo_received(&mut self, pdo: u8, mapping: &[crate::pdo::MappingEntry<'static>]) {
+            let mapping = mapping
+                .iter()
+                .map(|entry| (entry.index, entry.sub, entry.length))
+                .collect();
+            self.received.push((pdo, mapping));
+        }
+    }
+
+    /// A CAN FD node whose PDOs hold 64 mapping entries reports all of them for a received RPDO
+    #[test]
+    fn test_node_reports_rpdo_with_64_mappings() {
+        use crate::pdo::{Pdo, PdoData, PdoDefaults};
+        use zencan_common::{
+            can::{CanFdMessage, CanId},
+            AtomicCell,
+        };
+
+        // 64 one-byte mappings of the same object: the last byte of the PDO wins
+        const MAPPINGS: [u32; 64] = [(0x2000 << 16) | 8; 64];
+
+        struct ByteObject {
+            value: ScalarFieldU8,
+        }
+        impl ProvidesSubObjects for ByteObject {
+            fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
+                (sub == 0).then_some((SubInfo::new_u8().rw_access(), &self.value))
+            }
+
+            fn object_code(&self) -> ObjectCode {
+                ObjectCode::Var
+            }
+        }
+
+        let object2000 = Box::leak(Box::new(ByteObject {
+            value: ScalarFieldU8::new(0),
+        }));
+        let entries = Box::leak(Box::new([ODEntry {
+            index: 0x2000,
+            object: &*object2000,
+        }]));
+        let od = Box::leak(Box::new(TestOd { entries }));
+
+        let pdo_nmt_state = Box::leak(Box::new(AtomicCell::new(NmtState::PreOperational)));
+        let data = Box::leak(Box::new(PdoData::<CanFdMessage, 64>::default()));
+        let defaults = Box::leak(Box::new(PdoDefaults::new(
+            0x200, false, true, true, true, 254, &MAPPINGS,
+        )));
+        let rpdos = Box::leak(Box::new([Pdo::new(&*od, pdo_nmt_state, data, defaults)]));
+        rpdos[0].init_defaults();
+
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, CanFdMessage>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new_generic(
+            rpdos,
+            &[],
+            tx_queue,
+            sdo_buffer,
+        )));
+        let state = Box::leak(Box::new(NodeState::new(rpdos, &[])));
+        // The frame type and the number of mapping entries are inferred from the mailbox
+        let mut node = Node::new(
+            NodeId::new(1).unwrap(),
+            PdoRecorder::default(),
+            mbox,
+            state,
+            od,
+        );
+        node.process(0);
+
+        let start: CanMessage = NmtCommand {
+            cs: NmtCommandSpecifier::Start,
+            node: 1,
+        }
+        .into();
+        mbox.store_message(start.try_into().unwrap()).unwrap();
+        node.process(0);
+        assert_eq!(NmtState::Operational, node.nmt_state());
+
+        let payload: Vec<u8> = (1..=64).collect();
+        mbox.store_message(CanFdMessage::new(CanId::Std(0x201), &payload))
+            .unwrap();
+        assert!(node.process(0));
+
+        assert_eq!(vec![(0, vec![(0x2000, 0, 1); 64])], node.callbacks.received);
+        assert_eq!(64, object2000.value.load());
     }
 }

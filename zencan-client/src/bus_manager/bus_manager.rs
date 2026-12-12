@@ -21,6 +21,7 @@ use zencan_common::{
 };
 
 use super::shared_sender::SharedSender;
+use crate::emcy_listener::EmcyListener;
 use crate::sdo_client::{SdoClient, SdoClientError};
 use crate::{LssError, LssMaster, RawAbortCode};
 
@@ -382,6 +383,19 @@ impl<S: AsyncCanSender + Sync + Send> BusManager<S> {
         self.sdo_clients.lock(node_id)
     }
 
+    /// Get an [`EmcyListener`] for receiving the EMCY messages produced by nodes on the bus
+    ///
+    /// Each listener receives its own copy of every message received by the manager from the time
+    /// it is created; messages received before are not reported. The listener reports the EMCY
+    /// messages of all nodes, unless it is restricted with [`EmcyListener::with_node`].
+    ///
+    /// Messages are queued for the listener until it reads them; once its queue is full, new
+    /// messages are dropped with a warning. Read the listener regularly, and drop it when it is no
+    /// longer needed.
+    pub fn emcy_listener(&self) -> EmcyListener<SharedReceiverChannel> {
+        EmcyListener::new(self.receiver.create_rx())
+    }
+
     /// Get a list of known nodes
     pub async fn node_list(&self) -> Vec<NodeInfo> {
         let node_map = self.nodes.lock().await;
@@ -575,5 +589,109 @@ impl<S: AsyncCanSender + Sync + Send> BusManager<S> {
         let rpdos = read_rpdo_config(&mut client).await?;
 
         Ok(PdoScanResult { tpdos, rpdos })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::{channel, Receiver, Sender};
+    use zencan_common::{
+        can::{CanMessage, CanSendError},
+        protocol::{emcy_code, error_register, EmcyMessage},
+    };
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct MockSendError(CanMessage);
+
+    impl CanSendError for MockSendError {
+        fn into_can_message(self) -> CanMessage {
+            self.0
+        }
+
+        fn message(&self) -> String {
+            "mock send failed".into()
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockSender {
+        tx: Sender<CanMessage>,
+    }
+
+    impl AsyncCanSender for MockSender {
+        type Error = MockSendError;
+
+        async fn send(&mut self, msg: CanMessage) -> Result<(), Self::Error> {
+            self.tx.try_send(msg).map_err(|_| MockSendError(msg))
+        }
+    }
+
+    struct MockReceiver {
+        rx: Receiver<CanMessage>,
+    }
+
+    #[derive(Debug)]
+    struct MockReceiveError;
+
+    impl AsyncCanReceiver for MockReceiver {
+        type Error = MockReceiveError;
+
+        fn try_recv(&mut self) -> Option<CanMessage> {
+            self.rx.try_recv().ok()
+        }
+
+        async fn recv(&mut self) -> Result<CanMessage, Self::Error> {
+            self.rx.recv().await.ok_or(MockReceiveError)
+        }
+    }
+
+    #[tokio::test]
+    async fn emcy_listener_receives_from_bus() {
+        let (bus_tx, manager_rx) = channel(16);
+        let (manager_tx, _bus_rx) = channel(16);
+        let manager = BusManager::new(
+            MockSender { tx: manager_tx },
+            MockReceiver { rx: manager_rx },
+        );
+        let mut all = manager.emcy_listener();
+        let mut node_6 = manager.emcy_listener().with_node(6);
+
+        let emcy = |node| EmcyMessage {
+            node,
+            error_code: emcy_code::CAN_OVERRUN,
+            error_register: error_register::COMMUNICATION,
+            data: [0; 5],
+        };
+        bus_tx
+            .send(CanMessage::new(CanId::std(0x705), &[5]))
+            .await
+            .unwrap();
+        bus_tx.send(emcy(5).into()).await.unwrap();
+        bus_tx.send(emcy(6).into()).await.unwrap();
+
+        let timeout = Duration::from_secs(1);
+        assert_eq!(
+            tokio::time::timeout(timeout, all.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            emcy(5)
+        );
+        assert_eq!(
+            tokio::time::timeout(timeout, all.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            emcy(6)
+        );
+        assert_eq!(
+            tokio::time::timeout(timeout, node_6.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            emcy(6)
+        );
     }
 }
