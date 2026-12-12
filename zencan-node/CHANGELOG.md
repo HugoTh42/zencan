@@ -79,8 +79,8 @@ Human-friendly documentation of releases and what's changed in them for the zenc
 
 - A PDO mapping count whose entries exceed one frame (8 bytes for classic CAN, 64 for CAN FD) is
   refused with abort code 0x06040042 (`PdoTooLong`) when written, instead of being accepted and
-  truncated when sent. So is a mapping count above the number of mapping entries. Writing an empty
-  value to sub 0 of a PDO mapping object no longer panics.
+  truncated when sent. So is a mapping count above the number of entries the PDO has room for.
+  Writing an empty value to sub 0 of a PDO mapping object no longer panics.
 - Receiving an RPDO whose mapping count covers an entry which was never written no longer panics.
   The set entries before it are stored and passed to `Callbacks::pdo_received`.
 - Deprecation warning from tokio 1.53.3 in the socketcan backend (`AsyncFd::new`).

@@ -233,7 +233,10 @@ let manager = BusManager::new(ClassicAdapter::new(tx), ClassicAdapter::new(rx));
 - **Only the mapping count is checked.** A count is checked against the entries present when it is
   written. Entries of an active mapping rewritten in place are not checked again: CiA 301 has
   clients write a count of 0 before changing the entries, which zencan-client does. What exceeds
-  the frame is not transmitted.
+  the frame is not transmitted. Stored objects are restored count first, so the stored count is
+  checked against the entries present before the restore: an oversized mapping saved after an
+  in-place rewrite comes back unchecked, and restoring over a different mapping without a reset
+  first can refuse the stored count while still restoring its entries.
 - **stm32l5-minimal runs its data phase at 1 Mbit/s.** Faster rates need transceiver delay
   compensation, which fdcan 0.2 does not configure.
 
