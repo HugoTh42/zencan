@@ -48,6 +48,9 @@ Human-friendly documentation of releases and what's changed in them for the zenc
 
 ### Changed
 
+- The declared minimum supported Rust version is now 1.87, up from 1.81. The crate could not be
+  built with 1.81: the `heapless` 0.9 dependency requires Rust 1.87. The code's own requirements are
+  unchanged.
 - **Behaviour change:** a PDO mapping entry (subs 1+ of 0x1600+ and 0x1A00+) can only be written
   while the mapping count (sub 0) is 0. Otherwise the write is refused with abort code 0x06010000
   (`UnsupportedAccess`). Clients must set the count to 0, write the entries, then write the count,

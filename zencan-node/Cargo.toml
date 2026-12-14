@@ -2,7 +2,7 @@
 name = "zencan-node"
 version = "0.0.5"
 authors = ["Jeff McBride <jeff@jeffmcbride.net>"]
-rust-version = "1.81"
+rust-version = "1.87"
 description = "Library for implementing an OPENCan node, primarily on an MCU"
 keywords = ["no_std", "embedded", "CAN", "CANOpen"]
 categories = ["embedded", "no-std", "no-std::no-alloc"]
