@@ -770,7 +770,7 @@ impl<S: AsyncCanSender, R: AsyncCanReceiver> SdoClient<S, R> {
         self.write_u8(mapping_index, 0, 0).await?;
 
         // Write the mappings
-        assert!(cfg.mappings.len() < 0x40);
+        assert!(cfg.mappings.len() <= 0x40);
         for (i, m) in cfg.mappings.iter().enumerate() {
             let mapping_value = m.to_object_value();
             self.write_u32(mapping_index, (i + 1) as u8, mapping_value)

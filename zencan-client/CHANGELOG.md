@@ -2,6 +2,29 @@
 
 Human-friendly documentation of releases and what's changed in them for the zencan-client crate.
 
+## Unreleased
+
+### Added
+
+- `open_socketcan_fd` re-export, to open a CAN FD socketcan interface. Wrap its handles in
+  `zencan_common::can::ClassicAdapter` to run `SdoClient`, `NmtMaster`, `LssMaster` or `BusManager`
+  on a CAN FD bus. See [docs/canfd.md](../docs/canfd.md).
+- `NmtMaster::nmt_enter_preop` to command nodes into the PreOperational state.
+- `EmcyListener` to receive the EMCY messages produced by nodes, from all nodes or from a single
+  one. It recognizes EMCY messages on the default COB-IDs (`0x80 + node ID`).
+- `BusManager::emcy_listener` to get an `EmcyListener` fed by the manager's receiver.
+
+### Changed
+
+- The CAN transport traits from zencan-common take a frame type parameter which defaults to
+  `CanMessage`. The client keeps using classic frames, so existing code is unaffected.
+
+### Fixed
+
+- `NmtMaster` no longer overwrites a known node when a heartbeat arrives from a lower node ID. The
+  shift that makes room in the sorted node list iterated over an empty range.
+- `SdoClient` no longer panics when configuring a PDO with 64 mappings, the maximum.
+
 ## v0.0.5 - 2026-09-04
 
 ### Added
