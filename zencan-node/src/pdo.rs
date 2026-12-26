@@ -13,7 +13,8 @@
 //!
 //! An object can only be mapped, by default or at runtime, if its `pdo_mapping` in the device config
 //! allows it for the direction of the PDO, and if its access type does: an RPDO writes the object, a
-//! TPDO reads it.
+//! TPDO reads it. An RPDO must map the whole object, unless it is a string; a TPDO may map only the
+//! first bytes of any object.
 //!
 //! Each PDO maps up to 8 objects by default ([`N_MAPPING_PARAMS`]). `max_mappings` sets another
 //! limit, from 1 to 64, for all the PDOs of the device.
@@ -206,8 +207,11 @@ impl<'a> PdoDefaults<'a> {
 
     /// Mark these as the defaults of an RPDO, which only accepts objects an RPDO can write
     ///
+    /// An RPDO must map the whole of an object, unless the object is a string (visible, octet or
+    /// unicode), which can be written with less data than its size.
+    ///
     /// The generated code marks all its PDOs. A PDO which is marked neither as an RPDO nor as a
-    /// TPDO accepts any object, whatever its access type and its `pdo_mapping`.
+    /// TPDO accepts any object, whatever its access type and its `pdo_mapping`, and any part of it.
     pub const fn for_rpdo(mut self) -> Self {
         self.flags |= 1 << Self::RPDO_FLAG;
         self
@@ -221,6 +225,11 @@ impl<'a> PdoDefaults<'a> {
         self
     }
 
+    /// Return true if these are marked as the defaults of an RPDO
+    const fn is_rpdo(&self) -> bool {
+        self.flags & (1 << Self::RPDO_FLAG) != 0
+    }
+
     /// Return true if the sub object may be mapped to the PDO
     ///
     /// This is the check zencan-build makes on the default mappings.
@@ -232,8 +241,7 @@ impl<'a> PdoDefaults<'a> {
         } = sub_info;
         let rpdo_ok = pdo_mapping.supports_rpdo() && access_type.is_writable();
         let tpdo_ok = pdo_mapping.supports_tpdo() && access_type.is_readable();
-        (self.flags & (1 << Self::RPDO_FLAG) == 0 || rpdo_ok)
-            && (self.flags & (1 << Self::TPDO_FLAG) == 0 || tpdo_ok)
+        (!self.is_rpdo() || rpdo_ok) && (self.flags & (1 << Self::TPDO_FLAG) == 0 || tpdo_ok)
     }
 
     pub const fn valid(&self) -> bool {
@@ -642,7 +650,7 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
     /// sending/receiving PDOs.
     ///
     /// This function may fail if the mapped object doesn't exist, if it cannot be mapped to this
-    /// PDO, or if it is too short.
+    /// PDO, or if the length of the mapping does not suit it.
     fn try_create_mapping_entry(
         &'a self,
         mapping: PdoMapping,
@@ -662,14 +670,19 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
         if !self.defaults.accepts(&sub_info) {
             return Err(AbortCode::UnnallowedPdo);
         }
-        if sub_info.size() < length as usize / 8 {
+        let size = sub_info.size();
+        let length = length / 8;
+        // Only the strings can be written with less data than their size: an RPDO which maps a part
+        // of another object would have its data refused each time it is received
+        let whole_only = self.defaults.is_rpdo() && !sub_info.data_type.is_str();
+        if size < length as usize || (whole_only && size != length as usize) {
             return Err(AbortCode::IncompatibleParameter);
         }
         Ok(StoredMappingEntry {
             object: Some(object),
             index,
             sub,
-            length: length / 8,
+            length,
         })
     }
 
@@ -1021,9 +1034,15 @@ impl<F: NodeFrame, const M: usize> ObjectAccess for PdoMappingObject<'_, F, M> {
 mod tests {
     use super::*;
     use crate::object_dict::{
-        ByteField, ODEntry, ScalarFieldU16, ScalarFieldU32, ScalarFieldU64, ScalarFieldU8,
+        ByteField, CallbackSubObject, NullTermByteField, ODEntry, ScalarField, ScalarFieldBool,
+        ScalarFieldF32, ScalarFieldF64, ScalarFieldI16, ScalarFieldI24, ScalarFieldI32,
+        ScalarFieldI64, ScalarFieldI8, ScalarFieldU16, ScalarFieldU24, ScalarFieldU32,
+        ScalarFieldU64, ScalarFieldU8,
     };
-    use zencan_common::can::{CanFdMessage, CanFrame};
+    use zencan_common::{
+        can::{CanFdMessage, CanFrame},
+        object_model::{TimeDifference, TimeOfDay},
+    };
 
     #[derive(Default)]
     struct TestObject {
@@ -2050,5 +2069,152 @@ mod tests {
         let table = od_table(PdoMappingObject::new(pdo));
         crate::restore_stored_objects(table, &saved);
         assert_eq!(0, pdo.data.valid_maps.load());
+    }
+
+    /// One object of each data type, at 0x5000 and up, with the storage zencan-build gives it
+    struct TypedOd {
+        objects: Vec<&'static dyn ObjectAccess>,
+    }
+
+    impl TypedOd {
+        fn new() -> &'static Self {
+            fn var<T: SubObjectAccess + 'static>(
+                data_type: DataType,
+                value: T,
+            ) -> &'static dyn ObjectAccess {
+                Box::leak(Box::new(VarObject { data_type, value }))
+            }
+            Box::leak(Box::new(Self {
+                objects: vec![
+                    var(DataType::Boolean, ScalarFieldBool::default()),
+                    var(DataType::Int8, ScalarFieldI8::default()),
+                    var(DataType::Int16, ScalarFieldI16::default()),
+                    var(DataType::Int24, ScalarFieldI24::default()),
+                    var(DataType::Int32, ScalarFieldI32::default()),
+                    var(DataType::Int64, ScalarFieldI64::default()),
+                    var(DataType::UInt8, ScalarFieldU8::default()),
+                    var(DataType::UInt16, ScalarFieldU16::default()),
+                    var(DataType::UInt24, ScalarFieldU24::default()),
+                    var(DataType::UInt32, ScalarFieldU32::default()),
+                    var(DataType::UInt64, ScalarFieldU64::default()),
+                    var(DataType::Real32, ScalarFieldF32::default()),
+                    var(DataType::Real64, ScalarFieldF64::default()),
+                    var(
+                        DataType::VisibleString(6),
+                        NullTermByteField::<6>::default(),
+                    ),
+                    var(DataType::OctetString(6), ByteField::<6>::default()),
+                    var(
+                        DataType::UnicodeString(6),
+                        NullTermByteField::<6>::default(),
+                    ),
+                    var(DataType::TimeOfDay, ScalarField::<TimeOfDay>::default()),
+                    var(
+                        DataType::TimeDifference,
+                        ScalarField::<TimeDifference>::default(),
+                    ),
+                    var(DataType::Domain, CallbackSubObject::new()),
+                ],
+            }))
+        }
+    }
+
+    impl ObjectLookup<'static> for TypedOd {
+        fn find_object(&self, index: u16) -> Option<&'static dyn ObjectAccess> {
+            let i = index.checked_sub(0x5000)?;
+            self.objects.get(i as usize).copied()
+        }
+    }
+
+    /// Build a PDO without default mappings, for the direction set in `defaults`
+    fn pdo_with_direction(
+        od: &'static dyn ObjectLookup<'static>,
+        defaults: PdoDefaults<'static>,
+    ) -> &'static Pdo<'static> {
+        let data = Box::leak(Box::new(PdoData::new()));
+        let defaults = Box::leak(Box::new(defaults));
+        Box::leak(Box::new(Pdo::new(od, preoperational(), data, defaults)))
+    }
+
+    /// An RPDO accepts an entry shorter than its object only if the object can be written with it,
+    /// so that the data received for an accepted entry always reaches the object
+    #[test]
+    fn test_rpdo_entry_accepted_only_if_its_data_can_be_written() {
+        let od = TypedOd::new();
+        let pdo = pdo_with_direction(od, PdoDefaults::DEFAULT.for_rpdo());
+        let obj = PdoMappingObject::new(pdo);
+        for (i, object) in od.objects.iter().enumerate() {
+            let info = object.sub_info(0).unwrap();
+            for len in 1..=8 {
+                let context = format!("{len} bytes of {:?}", info.data_type);
+                obj.write(0, &[0]).unwrap();
+                let result = write_entry(&obj, 1, mapping(0x5000 + i as u16, len as u8 * 8));
+                if result.is_ok() {
+                    obj.write(0, &[1]).unwrap();
+                    assert!(pdo.store_pdo_data(&[1; 8][..len]));
+                    let mut value = [0; 8];
+                    object.read(0, 0, &mut value[..len]).unwrap();
+                    assert_eq!([1; 8][..len], value[..len], "{context} not written");
+                }
+                let writable = len == info.size() || (len < info.size() && info.data_type.is_str());
+                let expected = if writable {
+                    Ok(())
+                } else {
+                    Err(AbortCode::IncompatibleParameter)
+                };
+                assert_eq!(expected, result, "{context}");
+            }
+        }
+    }
+
+    /// A TPDO may send the first bytes of any object, and so may a PDO without a direction
+    #[test]
+    fn test_tpdo_entry_may_be_shorter_than_its_object() {
+        let od = TypedOd::new();
+        for defaults in [PdoDefaults::DEFAULT.for_tpdo(), PdoDefaults::DEFAULT] {
+            let obj = PdoMappingObject::new(pdo_with_direction(od, defaults));
+            for (i, object) in od.objects.iter().enumerate() {
+                let info = object.sub_info(0).unwrap();
+                for len in 1..=8 {
+                    let expected = if len <= info.size() {
+                        Ok(())
+                    } else {
+                        Err(AbortCode::IncompatibleParameter)
+                    };
+                    assert_eq!(
+                        expected,
+                        write_entry(&obj, 1, mapping(0x5000 + i as u16, len as u8 * 8)),
+                        "{len} bytes of {:?}",
+                        info.data_type
+                    );
+                }
+            }
+        }
+    }
+
+    /// A stored RPDO mapping with an entry shorter than its number, as accepted by earlier
+    /// firmware, is restored with a count of 0
+    #[test]
+    fn test_restore_of_rpdo_entry_shorter_than_its_object_is_refused() {
+        let table_of = |pdo| -> &'static [ODEntry<'static>] {
+            let object = Box::leak(Box::new(PdoMappingObject::new(pdo)));
+            Box::leak(Box::new([ODEntry {
+                index: 0x1600,
+                object,
+            }]))
+        };
+        let od = WideOd::new();
+        // 8 of the 16 bytes at 0x2200 can be written, 1 of the 2 bytes at 0x2100 cannot
+        for (short_entry, count) in [(mapping(0x2200, 64), 1), (mapping(0x2100, 8), 0)] {
+            // A PDO without a direction accepts both entries, as the earlier firmware did
+            let table = table_of(pdo_with_direction(od, PdoDefaults::DEFAULT));
+            write_mapping(table[0].object, 1, short_entry).unwrap();
+            table[0].object.write(0, &[1]).unwrap();
+            let saved = save(table);
+
+            let table = table_of(pdo_with_direction(od, PdoDefaults::DEFAULT.for_rpdo()));
+            crate::restore_stored_objects(table, &saved);
+            assert_eq!(Ok(count), table[0].object.read_u8(0), "{short_entry:x}");
+        }
     }
 }

@@ -670,17 +670,35 @@ async fn test_mapping_of_unsuitable_objects_is_refused() {
 
     let test_task = move |_ctx: TestContext| async move {
         for (mapping, accepted, refused) in [
-            (RPDO0_MAPPING, RPDO_OBJECT, [TPDO_OBJECT, VENDOR_ID]),
-            (TPDO0_MAPPING, TPDO_OBJECT, [RPDO_OBJECT, VENDOR_ID]),
+            (
+                RPDO0_MAPPING,
+                RPDO_OBJECT,
+                [
+                    (TPDO_OBJECT, AbortCode::UnnallowedPdo),
+                    (VENDOR_ID, AbortCode::UnnallowedPdo),
+                    // 4 bytes cannot be written to a u64
+                    (0x2101_0020, AbortCode::IncompatibleParameter),
+                ],
+            ),
+            (
+                TPDO0_MAPPING,
+                TPDO_OBJECT,
+                [
+                    (RPDO_OBJECT, AbortCode::UnnallowedPdo),
+                    (VENDOR_ID, AbortCode::UnnallowedPdo),
+                    // Longer than the object
+                    (0x2001_0048, AbortCode::IncompatibleParameter),
+                ],
+            ),
         ] {
             client.write_u8(mapping, 0, 0).await.unwrap();
             client.write_u32(mapping, 1, accepted).await.unwrap();
-            for entry in refused {
+            for (entry, code) in refused {
                 assert_eq!(
                     SdoClientError::ServerAbort {
                         index: mapping,
                         sub: 1,
-                        abort_code: RawAbortCode::Valid(AbortCode::UnnallowedPdo),
+                        abort_code: RawAbortCode::Valid(code),
                     },
                     client.write_u32(mapping, 1, entry).await.unwrap_err()
                 );
@@ -688,6 +706,11 @@ async fn test_mapping_of_unsuitable_objects_is_refused() {
             // The entry keeps its value
             assert_eq!(accepted, client.read_u32(mapping, 1).await.unwrap());
         }
+        // A TPDO can send the first 4 bytes of a u64
+        client
+            .write_u32(TPDO0_MAPPING, 1, 0x2001_0020)
+            .await
+            .unwrap();
     };
 
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
