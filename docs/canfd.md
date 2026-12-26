@@ -118,9 +118,22 @@ above `max_mappings` gives `NoSuchSubIndex`.
 
 An entry is checked when it is written: the object must allow the direction of the PDO in its
 `pdo_mapping`, and be writable for an RPDO or readable for a TPDO. Otherwise the write is refused with
-abort code 0x06040041 (`UnnallowedPdo`). These are the rules zencan-build applies to the default
-mappings, and they hold in both formats. `pdo_mapping` is `none` when absent from the device config,
+abort code 0x06040041 (`UnnallowedPdo`). `pdo_mapping` is `none` when absent from the device config,
 so an object which is only mapped at runtime needs it too.
+
+The length of an entry is checked too, and refused with abort code 0x06040043
+(`IncompatibleParameter`) when it does not suit the object:
+
+- It must be a multiple of 8 bits, not 0, and not longer than the object.
+- An RPDO must map the whole object, because a number, a boolean or a time cannot be written with
+  less data than its size. Only the string types (`VisibleString`, `OctetString`, `UnicodeString`)
+  can be mapped in part. Such an RPDO writes the first bytes of an `OctetString` and leaves the
+  others as they are; the other two get a shorter, null-terminated string.
+- A TPDO may map only the first bytes of any object.
+- A domain has no fixed size, and cannot be mapped.
+
+Only the data type of the object counts, even if an application callback would accept less data.
+These are the rules zencan-build applies to the default mappings, and they hold in both formats.
 
 A mapping entry can only be written while the count is 0, as CiA 301 has clients do: set the count
 to 0, write the entries, then write the count. Writing an entry while the count is not 0 is refused

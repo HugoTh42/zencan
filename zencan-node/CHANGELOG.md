@@ -64,6 +64,13 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   with abort code 0x06040041 (`UnnallowedPdo`). An object which is only mapped at runtime needs a
   `pdo_mapping` in the device config. `PdoDefaults::for_rpdo` and `PdoDefaults::for_tpdo` select the
   direction; a `Pdo` built by hand without them accepts any object, as before.
+- **Behaviour change:** an RPDO mapping entry which is shorter than its object is refused with abort
+  code 0x06040043 (`IncompatibleParameter`), unless the object is a string (`VisibleString`,
+  `OctetString` or `UnicodeString`). It used to be accepted, and the data received for it was then
+  dropped without an error, since such an object cannot be written in part. zencan-build refuses the
+  same entries in the default mappings of an RPDO, so a device config which has one no longer builds.
+  A stored RPDO mapping which has one is restored with a count of 0. TPDOs may still map the first
+  bytes of any object.
 - **Behaviour change:** the boot-up message has the state 0x00, as CiA 301 defines it, instead of
   0x7F (PreOperational). It is sent once after each start or reset, and counts as the first
   heartbeat. `Heartbeat::node_state` (zencan-common) gives the state of the node which sent it.

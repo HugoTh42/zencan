@@ -121,6 +121,21 @@ fn validate_pdo_defaults(
                 {
                     return Err(invalid("incompatible mapping type, width or access"));
                 }
+                // Only the strings can be written with less data than their size. The node applies
+                // the same rule to the mappings written at runtime.
+                if !transmit
+                    && !sub.data_type.is_str()
+                    && (mapping.size as usize / 8) < sub.data_type.size()
+                {
+                    return Err(invalid(&format!(
+                        "only a string can be mapped in part, but {} of the {} bits of 0x{:x}sub{} \
+                         are mapped",
+                        mapping.size,
+                        8 * sub.data_type.size(),
+                        mapping.index,
+                        mapping.sub
+                    )));
+                }
             }
         }
     }

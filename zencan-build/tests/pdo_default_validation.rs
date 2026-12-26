@@ -191,3 +191,77 @@ fn fd_rejects_rtr() {
     // Classic CAN keeps accepting RTR
     assert!(device_config_to_string(&wide_config(CLASSIC, false, mappings), false).is_ok());
 }
+
+/// Generate the code of a device whose TPDO 0 or RPDO 0 (`pdo`) maps `bits` bits of an object of
+/// type `data_type`
+fn map_by_default(pdo: &str, data_type: &str, bits: usize) -> Result<(), String> {
+    let config = DeviceConfig::load_from_str(&format!(
+        r#"
+        device_name = "partial"
+
+        [identity]
+        vendor_id = 1
+        product_code = 2
+        revision_number = 3
+
+        [pdos.{pdo}.0]
+        enabled = true
+        cob_id = 0x180
+        add_node_id = true
+        transmission_type = 254
+        mappings = [{{ index = 0x2000, sub = 0, size = {bits} }}]
+
+        [[objects]]
+        index = 0x2000
+        parameter_name = "Value"
+        object_type = "var"
+        data_type = "{data_type}"
+        access_type = "rw"
+        pdo_mapping = "both"
+        "#
+    ))
+    .unwrap();
+    match device_config_to_string(&config, false) {
+        Ok(_code) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The node refuses the same mappings at runtime, see the tests of `zencan_node::pdo`
+#[test]
+fn rpdo_must_map_the_whole_object_unless_it_is_a_string() {
+    for (data_type, size) in [
+        ("boolean", 1),
+        ("int8", 1),
+        ("int16", 2),
+        ("int24", 3),
+        ("int32", 4),
+        ("int64", 8),
+        ("uint8", 1),
+        ("uint16", 2),
+        ("uint24", 3),
+        ("uint32", 4),
+        ("uint64", 8),
+        ("real32", 4),
+        ("real64", 8),
+        ("TimeOfDay", 6),
+        ("TimeDifference", 6),
+    ] {
+        for len in 1..size {
+            assert_contains!(
+                map_by_default("rpdo", data_type, len * 8).unwrap_err(),
+                "RPDO 0: only a string can be mapped in part"
+            );
+            // A TPDO sends the first bytes of the object
+            map_by_default("tpdo", data_type, len * 8).unwrap();
+        }
+        map_by_default("rpdo", data_type, size * 8).unwrap();
+        map_by_default("tpdo", data_type, size * 8).unwrap();
+    }
+    for data_type in ["VisibleString(6)", "OctetString(6)", "UnicodeString(6)"] {
+        for len in 1..=6 {
+            map_by_default("rpdo", data_type, len * 8).unwrap();
+            map_by_default("tpdo", data_type, len * 8).unwrap();
+        }
+    }
+}
