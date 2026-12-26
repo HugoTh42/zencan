@@ -2,8 +2,8 @@
 use defmt_or_log::warn;
 use zencan_common::{
     can::{CanFrame, CanId, CanMessage},
-    protocol::{SyncObject, LSS_REQ_ID, NMT_CMD_ID, SYNC_ID},
-    AtomicCell,
+    protocol::{NmtCommand, NmtCommandSpecifier, SyncObject, LSS_REQ_ID, NMT_CMD_ID, SYNC_ID},
+    AtomicCell, NodeId,
 };
 
 use crate::{
@@ -18,6 +18,9 @@ pub trait CanMessageQueue<F = CanMessage>: Send + Sync {
     fn push(&self, msg: F) -> Result<(), F>;
 
     fn pop(&self) -> Option<F>;
+
+    /// Returns true if `push` would be refused
+    fn is_full(&self) -> bool;
 }
 
 impl<const N: usize, F: CanFrame> CanMessageQueue<F> for PriorityQueue<N, F> {
@@ -28,6 +31,10 @@ impl<const N: usize, F: CanFrame> CanMessageQueue<F> for PriorityQueue<N, F> {
 
     fn pop(&self) -> Option<F> {
         self.pop()
+    }
+
+    fn is_full(&self) -> bool {
+        self.is_full()
     }
 }
 
@@ -52,7 +59,10 @@ pub struct NodeMbox<F: NodeFrame = CanMessage, const M: usize = N_MAPPING_PARAMS
     /// ID used for receiving SDO server requests
     sdo_rx_cob_id: AtomicCell<Option<CanId>>,
     sdo_comms: SdoComms,
-    nmt_mbox: AtomicCell<Option<CanMessage>>,
+    /// The ID of the node, which selects the NMT commands to store
+    node_id: AtomicCell<NodeId>,
+    /// The last NMT command received for this node
+    nmt_mbox: AtomicCell<Option<NmtCommandSpecifier>>,
     lss_receiver: LssReceiver,
     sync_flag: AtomicCell<Option<SyncObject>>,
     process_notify_cb: AtomicCell<Option<&'static (dyn Fn() + Sync)>>,
@@ -96,6 +106,7 @@ impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
         let sdo_rx_cob_id = AtomicCell::new(None);
         let sdo_tx_cob_id = AtomicCell::new(None);
         let sdo_comms = SdoComms::new(sdo_buffer);
+        let node_id = AtomicCell::new(NodeId::Unconfigured);
         let nmt_mbox = AtomicCell::new(None);
         let lss_receiver = LssReceiver::new();
         let sync_flag = AtomicCell::new(None);
@@ -107,6 +118,7 @@ impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
             sdo_rx_cob_id,
             sdo_tx_cob_id,
             sdo_comms,
+            node_id,
             nmt_mbox,
             lss_receiver,
             sync_flag,
@@ -155,7 +167,11 @@ impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
         &self.sdo_comms
     }
 
-    pub(crate) fn read_nmt_mbox(&self) -> Option<CanMessage> {
+    pub(crate) fn set_node_id(&self, node_id: NodeId) {
+        self.node_id.store(node_id);
+    }
+
+    pub(crate) fn read_nmt_mbox(&self) -> Option<NmtCommandSpecifier> {
         self.nmt_mbox.take()
     }
 
@@ -175,8 +191,11 @@ impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
         let id = msg.id();
         // NMT and SYNC frames padded by a CAN FD peer are accepted, as SDO and LSS frames are
         if id == NMT_CMD_ID {
-            self.nmt_mbox.store(Some(msg.into_classic()));
-            self.process_notify();
+            // They are decoded as such rather than through `ZencanMessage`, which would link the
+            // decoders of every other message type into the node.
+            if let Ok(cmd) = NmtCommand::try_from(msg.into_classic()) {
+                self.store_nmt_command(cmd);
+            }
             return Ok(());
         }
 
@@ -217,6 +236,29 @@ impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
         Err(msg)
     }
 
+    fn store_nmt_command(&self, cmd: NmtCommand) {
+        // Only the last command is kept until `process` runs, so a command for another node must
+        // not replace one for this node. A node without an ID does not take commands.
+        let NodeId::Configured(node_id) = self.node_id.load() else {
+            return;
+        };
+        if cmd.node != 0 && cmd.node != node_id.raw() {
+            return;
+        }
+        // The command may start the node. An RPDO received before it must not be applied then,
+        // while one which follows it must be, even if `process` runs after both.
+        self.discard_rpdos_unless_operational();
+        self.nmt_mbox.store(Some(cmd.cs));
+        self.process_notify();
+    }
+
+    /// Drop the received RPDOs which wait to be processed, unless the node is Operational
+    pub(crate) fn discard_rpdos_unless_operational(&self) {
+        for rpdo in self.rx_pdos {
+            rpdo.discard_frame_unless_operational();
+        }
+    }
+
     /// Get the next message ready for transmit
     ///
     /// Messages are prioritized as follows:
@@ -254,7 +296,15 @@ impl<F: NodeFrame, const M: usize> NodeMbox<F, M> {
         });
     }
 
+    /// Returns true if the general transmit queue has no room for another message
+    pub(crate) fn transmit_queue_is_full(&self) -> bool {
+        self.tx_queue.is_full()
+    }
+
     /// Store a message for transmission in the general transmit queue
+    ///
+    /// Messages leave the queue by priority, i.e. lowest ID first. Messages with the same ID leave
+    /// it in the order they were stored. The message is returned inside an Err if the queue is full.
     pub fn queue_transmit_message(&self, msg: F) -> Result<(), F> {
         self.tx_queue.push(msg)
     }

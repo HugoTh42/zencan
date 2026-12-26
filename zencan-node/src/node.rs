@@ -6,10 +6,8 @@ use core::{convert::Infallible, marker::PhantomData, sync::atomic::Ordering};
 use zencan_common::{
     can::{CanId, CanMessage},
     object_model::object_ids,
-    protocol::{
-        Heartbeat, LssIdentity, NmtCommand, NmtCommandSpecifier, NmtState, SyncObject, LSS_RESP_ID,
-    },
-    AtomicCell, NodeId,
+    protocol::{Heartbeat, LssIdentity, NmtCommandSpecifier, NmtState, SyncObject, LSS_RESP_ID},
+    NodeId,
 };
 
 use crate::{
@@ -340,6 +338,7 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
         for pdo in state.rpdos().iter().chain(state.tpdos()) {
             pdo.set_node_id(node_id);
         }
+        mbox.set_node_id(node_id);
 
         let mut node = Self {
             node_id,
@@ -403,12 +402,13 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
             for pdo in self.state.rpdos().iter().chain(self.state.tpdos()) {
                 pdo.set_node_id(new_node_id);
             }
+            self.mbox.set_node_id(new_node_id);
             self.reset_comm();
         }
 
         let booting = self.nmt_state() == NmtState::Bootup;
         if booting {
-            // Set state before calling boot_up, so the heartbeat state is correct
+            // The boot-up message tells that the node is in PreOperational
             self.enter_preoperational();
             self.boot_up();
         }
@@ -418,6 +418,8 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
         if self.auto_start && self.node_id.is_configured() {
             // Clear flag so that we will not automatically enter operational again until reboot
             self.auto_start = false;
+            // Unlike with an NMT command, everything received so far came before the transition
+            self.mbox.discard_rpdos_unless_operational();
             self.enter_operational();
         }
 
@@ -448,24 +450,23 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
         }
 
         // Process NMT
-        if let Some(msg) = self.mbox.read_nmt_mbox() {
-            // The mailbox only holds frames with the NMT command ID. They are decoded as such
-            // rather than through `ZencanMessage`, which would link the decoders of every other
-            // message type into the node.
-            if let Ok(cmd) = NmtCommand::try_from(msg) {
-                self.message_count += 1;
-                // We cannot respond to NMT commands if we do not have a valid node ID
-
-                if let NodeId::Configured(node_id) = self.node_id {
-                    if cmd.node == 0 || cmd.node == node_id.raw() {
-                        debug!("Received NMT command: {:?}", cmd.cs);
-                        self.handle_nmt_command(cmd.cs);
-                    }
-                }
-            }
+        if let Some(cmd) = self.mbox.read_nmt_mbox() {
+            // The mailbox only holds commands for this node
+            self.message_count += 1;
+            debug!("Received NMT command: {:?}", cmd);
+            self.handle_nmt_command(cmd);
         }
 
-        if let Ok(Some(resp)) = self.lss_slave.process(self.mbox.lss_receiver()) {
+        // A request waits in the mailbox while the transmit queue is full: once it is processed, its
+        // response must go out, as the LSS master only expects one
+        let lss_response = if self.mbox.transmit_queue_is_full() {
+            None
+        } else {
+            self.lss_slave
+                .process(self.mbox.lss_receiver())
+                .unwrap_or(None)
+        };
+        if let Some(resp) = lss_response {
             self.send_message(resp.to_can_message(LSS_RESP_ID));
 
             if let Some(event) = self.lss_slave.pending_event() {
@@ -486,8 +487,13 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
             }
         }
 
-        if self.heartbeat_period_ms != 0 && now_us >= self.next_heartbeat_time_us {
-            self.send_heartbeat();
+        // A node which was just reset sends nothing until its boot-up message, on the next call
+        let nmt_state = self.nmt_state();
+        if self.heartbeat_period_ms != 0
+            && nmt_state != NmtState::Bootup
+            && now_us >= self.next_heartbeat_time_us
+        {
+            self.send_heartbeat(nmt_state);
             // Perform catchup if we are behind, e.g. if we have not send a heartbeat in a long
             // time because we have not been configured
             if self.next_heartbeat_time_us < now_us {
@@ -562,7 +568,16 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
                     continue;
                 }
                 if let Some(new_data) = rpdo.data.buffered_value.take() {
-                    rpdo.store_pdo_data(&new_data);
+                    let accepted = rpdo.store_pdo_data(&new_data);
+                    if E::ENABLED {
+                        self.state
+                            .emcy()
+                            .rpdo_received(i as u8, new_data.len() as u8, accepted);
+                    }
+                    if !accepted {
+                        debug!("RPDO {} ignored: {} bytes is too short", i, new_data.len());
+                        continue;
+                    }
                     // The copy of the mappings made for the callback grows with M. Nodes with more
                     // mapping entries than the default make it out of line, so that it is only on
                     // the stack during the callback. Nodes with the default keep it inline, which
@@ -599,14 +614,7 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
     /// Report a received RPDO, with its active mappings, to the callbacks
     #[inline(always)]
     fn notify_pdo_received(&mut self, index: u8, rpdo: &Pdo<'static, F, M>) {
-        // The count may cover entries which were never written. Like store_pdo_data, stop at the
-        // first of them.
-        let mapping: heapless::Vec<MappingEntry<'static>, M> = rpdo.data.mapping_params
-            [..rpdo.data.valid_maps.load().into()]
-            .iter()
-            .map(AtomicCell::load)
-            .map_while(|entry| entry.try_get_valid_entry())
-            .collect();
+        let mapping: heapless::Vec<MappingEntry<'static>, M> = rpdo.active_entries().collect();
         self.callbacks.pdo_received(index, mapping.as_slice());
     }
 
@@ -643,7 +651,7 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
         self.state.nmt_state()
     }
 
-    /// Get the number of received messages
+    /// Get the number of NMT commands received for this node
     pub fn rx_message_count(&self) -> u32 {
         self.message_count
     }
@@ -658,12 +666,13 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
         CanId::Std(0x600 + node_id as u16)
     }
 
-    fn send_message(&mut self, msg: CanMessage) {
+    /// Queue a message for transmission
+    ///
+    /// Returns false if the transmit queue is full. The message is lost then, unless the caller
+    /// sends it again later.
+    fn send_message(&mut self, msg: CanMessage) -> bool {
         self.transmit_flag = true;
-        // TODO: return  the error, and then handle it everywhere
-        if let Ok(msg) = F::try_from(msg) {
-            self.mbox.queue_transmit_message(msg).ok();
-        }
+        F::try_from(msg).is_ok_and(|msg| self.mbox.queue_transmit_message(msg).is_ok())
     }
 
     fn enter_operational(&mut self) {
@@ -735,19 +744,25 @@ impl<C: NodeCallbacks, F: NodeFrame, E: EmcySupport, const M: usize> Node<'_, C,
             }
             self.mbox.set_sdo_rx_cob_id(Some(self.sdo_rx_cob_id()));
             self.mbox.set_sdo_tx_cob_id(Some(self.sdo_tx_cob_id()));
-            self.send_heartbeat();
+            // CiA 301 has the boot-up message count as the first heartbeat
+            self.next_heartbeat_time_us = self.last_process_time_us;
+            self.send_heartbeat(NmtState::Bootup);
         }
     }
 
-    fn send_heartbeat(&mut self) {
+    /// Send a heartbeat with the given state. With the state `Bootup`, it is the boot-up message.
+    fn send_heartbeat(&mut self, state: NmtState) {
         if let NodeId::Configured(node_id) = self.node_id {
             let heartbeat = Heartbeat {
                 node: node_id.raw(),
                 toggle: false,
-                state: self.nmt_state(),
+                state,
             };
-            self.send_message(heartbeat.into());
-            self.next_heartbeat_time_us += (self.heartbeat_period_ms as u64) * 1000;
+            // While the transmit queue is full, the heartbeat stays due: the next call of process
+            // sends it
+            if self.send_message(heartbeat.into()) {
+                self.next_heartbeat_time_us += (self.heartbeat_period_ms as u64) * 1000;
+            }
         }
     }
 }
@@ -777,7 +792,7 @@ mod tests {
         emcy::{Emcy, EmcyStorage, NoEmcy},
         object_dict::{
             ODEntry, ObjectAccess, ObjectDictionary, ObjectLookup, ProvidesSubObjects,
-            ScalarFieldU8, SubInfo, SubObjectAccess,
+            ScalarFieldU16, ScalarFieldU8, SubInfo, SubObjectAccess,
         },
         priority_queue::PriorityQueue,
         Callbacks, Node, NodeCallbacks, NodeMbox, NodeState,
@@ -800,6 +815,19 @@ mod tests {
                 0 => Some((SubInfo::new_u8(), &self.value)),
                 _ => None,
             }
+        }
+
+        fn object_code(&self) -> ObjectCode {
+            ObjectCode::Var
+        }
+    }
+
+    /// A read-write u8 VAR
+    struct WritableObject(ScalarFieldU8);
+
+    impl ProvidesSubObjects for WritableObject {
+        fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
+            (sub == 0).then_some((SubInfo::new_u8().rw_access(), &self.0))
         }
 
         fn object_code(&self) -> ObjectCode {
@@ -928,7 +956,7 @@ mod tests {
         assert_eq!(NmtState::PreOperational, node.nmt_state());
         assert_eq!(
             mbox.next_transmit_message(),
-            Some(CanMessage::new(CanId::Std(0x705), &[0x7F]))
+            Some(CanMessage::new(CanId::Std(0x705), &[0]))
         );
         assert_eq!(mbox.next_transmit_message(), None);
         node.process(100);
@@ -1023,6 +1051,140 @@ mod tests {
         assert_eq!(mbox.next_transmit_message(), None);
     }
 
+    /// A heartbeat which is due while the transmit queue is full is delayed, not lost
+    #[test]
+    fn test_heartbeat_waits_for_room_in_transmit_queue() {
+        const PERIOD_US: u64 = 100_000;
+        const HEARTBEAT: CanMessage = CanMessage {
+            data: [0x7F, 0, 0, 0, 0, 0, 0, 0],
+            dlc: 1,
+            rtr: false,
+            id: CanId::Std(0x705),
+        };
+
+        struct HeartbeatPeriod(ScalarFieldU16);
+        impl ProvidesSubObjects for HeartbeatPeriod {
+            fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
+                (sub == 0).then_some((SubInfo::new_u16(), &self.0))
+            }
+
+            fn object_code(&self) -> ObjectCode {
+                ObjectCode::Var
+            }
+        }
+
+        let period = ScalarFieldU16::new((PERIOD_US / 1000) as u16);
+        let entries = Box::leak(Box::new([ODEntry {
+            index: 0x1017,
+            object: Box::leak(Box::new(HeartbeatPeriod(period))),
+        }]));
+        let od = Box::leak(Box::new(TestOd { entries }));
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, CanMessage>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new(&[], &[], tx_queue, sdo_buffer)));
+        let state = Box::leak(Box::new(NodeState::new(&[], &[])));
+        let mut node = Node::new(NodeId::new(5).unwrap(), (), mbox, state, od);
+        // The boot-up message is the first heartbeat, so the next one is due at PERIOD_US
+        node.process(0);
+        while mbox.next_transmit_message().is_some() {}
+        node.process(PERIOD_US - 1);
+        assert_eq!(None, mbox.next_transmit_message());
+
+        // The queue is full of more urgent frames when the heartbeat is due, for several calls
+        for i in 0..4 {
+            mbox.queue_transmit_message(CanMessage::new(CanId::Std(0x85), &[i]))
+                .unwrap();
+        }
+        node.process(PERIOD_US);
+        node.process(PERIOD_US + 10);
+        // As soon as one of them leaves, the heartbeat takes its place, once
+        assert_eq!(CanId::Std(0x85), mbox.next_transmit_message().unwrap().id());
+        node.process(PERIOD_US + 20);
+        node.process(PERIOD_US + 30);
+        for _ in 0..3 {
+            assert_eq!(CanId::Std(0x85), mbox.next_transmit_message().unwrap().id());
+        }
+        assert_eq!(Some(HEARTBEAT), mbox.next_transmit_message());
+        node.process(2 * PERIOD_US - 1);
+        assert_eq!(None, mbox.next_transmit_message());
+        node.process(2 * PERIOD_US + 20);
+        assert_eq!(Some(HEARTBEAT), mbox.next_transmit_message());
+
+        // A reset is followed by a single boot-up message, then by heartbeats
+        let boot_up = CanMessage::new(CanId::Std(0x705), &[0]);
+        let reset = NmtCommand {
+            cs: NmtCommandSpecifier::ResetComm,
+            node: 5,
+        };
+        const RESET_US: u64 = 7 * PERIOD_US;
+        mbox.store_message(reset.into()).unwrap();
+        while mbox.next_transmit_message().is_some() {}
+        node.process(RESET_US);
+        assert_eq!(None, mbox.next_transmit_message());
+        node.process(RESET_US + 10);
+        assert_eq!(Some(boot_up), mbox.next_transmit_message());
+        assert_eq!(None, mbox.next_transmit_message());
+        node.process(RESET_US + PERIOD_US);
+        assert_eq!(None, mbox.next_transmit_message());
+        node.process(RESET_US + PERIOD_US + 10);
+        assert_eq!(Some(HEARTBEAT), mbox.next_transmit_message());
+    }
+
+    /// A node which starts on its own does not apply an RPDO received before that
+    #[test]
+    fn test_autostart_discards_rpdo_received_before() {
+        use crate::pdo::{Pdo, PdoData, PdoDefaults};
+
+        let object2000 = Box::leak(Box::new(WritableObject(ScalarFieldU8::new(1))));
+        let entries = Box::leak(Box::new([
+            ODEntry {
+                index: 0x2000,
+                object: &*object2000,
+            },
+            ODEntry {
+                index: 0x5000,
+                object: Box::leak(Box::new(AutoStartObject::new(1))),
+            },
+        ]));
+        let od = Box::leak(Box::new(TestOd { entries }));
+        // The PDOs read the NMT state of the node, as in the generated code
+        struct NodeNmtState(std::sync::OnceLock<&'static NodeState<'static>>);
+        impl crate::NmtStateAccess for NodeNmtState {
+            fn nmt_state(&self) -> NmtState {
+                self.0.get().unwrap().nmt_state()
+            }
+        }
+        let nmt_state = Box::leak(Box::new(NodeNmtState(Default::default())));
+        let data = Box::leak(Box::new(PdoData::new()));
+        let defaults = Box::leak(Box::new(PdoDefaults::new(
+            0x200,
+            false,
+            true,
+            true,
+            true,
+            254,
+            &[(0x2000 << 16) | 8],
+        )));
+        let rpdos = Box::leak(Box::new([Pdo::new(&*od, nmt_state, data, defaults)]));
+        let state = Box::leak(Box::new(NodeState::new(rpdos, &[])));
+        nmt_state.0.set(state).ok();
+        rpdos[0].init_defaults();
+        let tx_queue = Box::leak(Box::new(PriorityQueue::<4, CanMessage>::new()));
+        let sdo_buffer = Box::leak(Box::new([0u8; 100]));
+        let mbox = Box::leak(Box::new(NodeMbox::new(rpdos, &[], tx_queue, sdo_buffer)));
+        let mut node = Node::new(NodeId::new(1).unwrap(), (), mbox, state, od);
+
+        let rpdo = |value| CanMessage::new(CanId::Std(0x201), &[value]);
+        mbox.store_message(rpdo(2)).unwrap();
+        assert!(!node.process(0));
+        assert_eq!(NmtState::Operational, node.nmt_state());
+        assert_eq!(1, object2000.0.load());
+
+        mbox.store_message(rpdo(3)).unwrap();
+        assert!(node.process(1));
+        assert_eq!(3, object2000.0.load());
+    }
+
     #[test]
     fn test_node_holds_emcy_until_configured_and_started() {
         let (mut node, mbox, emcy) = emcy_node::<CanMessage>(NodeId::Unconfigured);
@@ -1036,7 +1198,7 @@ mod tests {
         node.process(1);
         assert_eq!(
             mbox.next_transmit_message(),
-            Some(CanMessage::new(CanId::Std(0x709), &[0x7F]))
+            Some(CanMessage::new(CanId::Std(0x709), &[0]))
         );
         assert_eq!(mbox.next_transmit_message(), None);
         node.process(1);
@@ -1209,22 +1371,7 @@ mod tests {
         // 64 one-byte mappings of the same object: the last byte of the PDO wins
         const MAPPINGS: [u32; 64] = [(0x2000 << 16) | 8; 64];
 
-        struct ByteObject {
-            value: ScalarFieldU8,
-        }
-        impl ProvidesSubObjects for ByteObject {
-            fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
-                (sub == 0).then_some((SubInfo::new_u8().rw_access(), &self.value))
-            }
-
-            fn object_code(&self) -> ObjectCode {
-                ObjectCode::Var
-            }
-        }
-
-        let object2000 = Box::leak(Box::new(ByteObject {
-            value: ScalarFieldU8::new(0),
-        }));
+        let object2000 = Box::leak(Box::new(WritableObject(ScalarFieldU8::new(0))));
         let entries = Box::leak(Box::new([ODEntry {
             index: 0x2000,
             object: &*object2000,
@@ -1273,6 +1420,6 @@ mod tests {
         assert!(node.process(0));
 
         assert_eq!(vec![(0, vec![(0x2000, 0, 1); 64])], node.callbacks.received);
-        assert_eq!(64, object2000.value.load());
+        assert_eq!(64, object2000.0.load());
     }
 }

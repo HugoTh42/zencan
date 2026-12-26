@@ -261,7 +261,7 @@ fn main() -> ! {
     let mut can = FdCan::new(FdCan1 {}).into_config_mode();
     // Bit timing calculated at http://www.bittiming.can-wiki.info/
     let can_config = FdCanConfig::default()
-        .set_automatic_retransmit(false)
+        .set_automatic_retransmit(true)
         .set_frame_transmit(fdcan::config::FrameTransmissionConfig::ClassicCanOnly)
         .set_data_bit_timing(DataBitTiming {
             transceiver_delay_compensation: false,

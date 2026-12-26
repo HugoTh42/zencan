@@ -56,7 +56,18 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   (`UnsupportedAccess`). Clients must set the count to 0, write the entries, then write the count,
   as CiA 301 describes and as zencan-client does. This keeps an accepted mapping within one frame.
 - Stored PDO mappings are restored entries first, then the count. A stored mapping which exceeds
-  one frame is restored with a count of 0 instead of being truncated when sent.
+  one frame, or which has an entry the node refuses, is restored with a count of 0 instead of being
+  truncated when sent or completed with the default entries.
+- **Behaviour change:** a PDO mapping entry written at runtime is checked like the default mappings
+  are by zencan-build: the `pdo_mapping` of the object must allow the direction of the PDO, and its
+  access type must allow the PDO to write it (RPDO) or read it (TPDO). Otherwise the write is refused
+  with abort code 0x06040041 (`UnnallowedPdo`). An object which is only mapped at runtime needs a
+  `pdo_mapping` in the device config. `PdoDefaults::for_rpdo` and `PdoDefaults::for_tpdo` select the
+  direction; a `Pdo` built by hand without them accepts any object, as before.
+- **Behaviour change:** the boot-up message has the state 0x00, as CiA 301 defines it, instead of
+  0x7F (PreOperational). It is sent once after each start or reset, and counts as the first
+  heartbeat. `Heartbeat::node_state` (zencan-common) gives the state of the node which sent it.
+- `Node::rx_message_count` counts the NMT commands for this node only.
 - **Breaking:** `DevicePdoConfig` (zencan-build) has a new public field `max_mappings`. Struct
   literals must set it, e.g. with `..Default::default()`.
 - The mapping objects 0x1600+ and 0x1A00+ declare `max_mappings` sub objects, instead of 64 of which
@@ -96,6 +107,34 @@ Human-friendly documentation of releases and what's changed in them for the zenc
   continues after it. It used to be sent a third time, with a CRC which counted it twice.
 - With EMCY support, object 0x1014 read right after boot-up gives `0x80 + node ID`, instead of
   0x80 until the next call of `Node::process`.
+- EMCY messages, and other messages with the same ID, leave the transmit queue in the order they
+  were queued. A later message could overtake an earlier one, so that the last EMCY message received
+  could be an error reset while an error was active.
+- A heartbeat which is due while the transmit queue is full is sent once there is room, instead of
+  being lost. An LSS request received then is answered once there is room.
+- An RPDO received while the node is not Operational is no longer applied when the node starts. An
+  RPDO received after the start command still is, even if `Node::process` runs after both.
+- An RPDO with less data than its mapping needs is ignored as a whole, instead of being applied in
+  part and reported to `Callbacks::pdo_received`. A node with EMCY support raises the error 0x8210
+  (`emcy_code::PDO_LENGTH`), which takes one entry of `max_active_errors`.
+- An object which was removed from the mapping of a TPDO no longer triggers it.
+- An NMT command for another node no longer replaces a command for this node which `Node::process` has
+  not handled yet.
+- SDO block upload:
+  - After a lost segment, the transfer resumes with the segment which follows the last one
+    acknowledged, instead of repeating segments which the client already has.
+  - Values whose length is a multiple of 7 bytes are uploaded. The transfer used to fail with a CRC
+    error.
+  - The last segment of a value which fills a whole sub-block is flagged as the last one.
+  - The node no longer answers the end of the upload with an abort, which the client could take for
+    the response to its next request.
+  - A client which aborts the upload while the segments are being sent no longer makes the node panic.
+- Saving a persisted object longer than 32 bytes, or a persisted boolean, no longer panics.
+- Restoring stored objects no longer stops at the first empty string, which lost all the objects
+  stored after it.
+- Booleans can be read by SDO.
+- The stm32l5-minimal and stm32g0-lilos-node examples no longer disable the automatic retransmission
+  of CAN frames, which lost every frame that lost arbitration.
 - Receiving an RPDO whose mapping count covers an entry which was never written no longer panics.
   The set entries before it are stored and passed to `Callbacks::pdo_received`.
 - Deprecation warning from tokio 1.53.3 in the socketcan backend (`AsyncFd::new`).

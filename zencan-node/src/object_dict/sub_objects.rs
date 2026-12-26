@@ -329,12 +329,8 @@ impl ScalarFieldBool {
 
 impl SubObjectAccess for ScalarFieldBool {
     fn read(&self, offset: usize, buf: &mut [u8]) -> Result<usize, AbortCode> {
-        let value = self.value.load(Ordering::Acquire);
-        if offset != 0 || buf.len() > 1 {
-            return Err(AbortCode::DataTypeMismatchLengthHigh);
-        }
-        buf[0] = if value { 1 } else { 0 };
-        Ok(1)
+        let bytes = [self.value.load(Ordering::Acquire) as u8];
+        read_object(bytes, offset, buf)
     }
 
     fn read_size(&self) -> usize {
@@ -884,6 +880,8 @@ mod tests {
         let read_size = field.read(0, &mut read_buf).unwrap();
         assert_eq!(1, read_size);
         assert_eq!([1], read_buf);
+        // As for the other fields, the buffer may be longer than the value
+        sub_read_test_helper(&field, &[1]);
     }
 
     #[test]

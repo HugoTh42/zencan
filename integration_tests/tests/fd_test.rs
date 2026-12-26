@@ -6,8 +6,8 @@ use integration_tests::{object_dict1, object_dict4, prelude::*};
 use serial_test::serial;
 use zencan_client::{nmt_master::NmtMaster, EmcyListener};
 use zencan_common::{
-    can::{AsyncCanReceiver, AsyncCanSender, CanFdMessage, CanFrame, CanId},
-    protocol::{emcy_code, error_register, EmcyMessage},
+    can::{AsyncCanReceiver, AsyncCanSender, CanFdMessage, CanFrame, CanId, CanMessage},
+    protocol::{emcy_code, error_register, EmcyMessage, NmtCommand, NmtCommandSpecifier, NmtState},
 };
 use zencan_node::object_dict::ObjectAccess as _;
 
@@ -504,6 +504,190 @@ async fn test_fd_emcy_received_by_classic_listener() {
 
         assert!(listener.try_recv().is_none());
         assert!(other_node.try_recv().is_none());
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}
+
+/// Pass an NMT command for the FD node to its mailbox
+fn store_nmt(cs: NmtCommandSpecifier) {
+    let msg: CanMessage = NmtCommand {
+        cs,
+        node: FD_NODE_ID,
+    }
+    .into();
+    object_dict4::get_od()
+        .node_mbox()
+        .store_message(msg.try_into().unwrap())
+        .unwrap();
+}
+
+/// Pass RPDO1 of the FD node, carrying `value` and a u16, to its mailbox
+fn store_rpdo1(value: u64) {
+    let mut data = value.to_le_bytes().to_vec();
+    data.extend_from_slice(&[0, 0]);
+    let id = CanId::std(0x300 + FD_NODE_ID as u16);
+    object_dict4::get_od()
+        .node_mbox()
+        .store_message(CanFdMessage::new(id, &data))
+        .unwrap();
+}
+
+/// An RPDO is only applied if the node is Operational, or about to be, when it is received
+#[serial]
+#[test]
+fn test_rpdo_received_before_start_is_discarded() {
+    let _clean = CleanEmcy::new();
+    let object = object_dict4::get_od().object2101();
+    let mut node = fd_node();
+    node.process(0);
+    assert_eq!(NmtState::PreOperational, node.nmt_state());
+    object.set_value(1);
+
+    // Received in PreOperational, long before the start command
+    store_rpdo1(2);
+    node.process(1);
+    store_nmt(NmtCommandSpecifier::Start);
+    assert!(!node.process(2));
+    assert_eq!(NmtState::Operational, node.nmt_state());
+    assert_eq!(1, object.get_value());
+
+    // Received in Stopped
+    store_nmt(NmtCommandSpecifier::Stop);
+    node.process(3);
+    store_rpdo1(3);
+    node.process(4);
+
+    // Received just before the start command, both being processed by the same call
+    store_rpdo1(4);
+    store_nmt(NmtCommandSpecifier::Start);
+    assert!(!node.process(5));
+    assert_eq!(1, object.get_value());
+
+    // Received right after the start command, before the node had a chance to process it
+    store_nmt(NmtCommandSpecifier::Stop);
+    node.process(6);
+    store_nmt(NmtCommandSpecifier::Start);
+    store_rpdo1(5);
+    assert!(node.process(7));
+    assert_eq!(5, object.get_value());
+
+    // While Operational, an NMT command for the node or for others does not lose an RPDO
+    store_rpdo1(6);
+    store_nmt(NmtCommandSpecifier::Start);
+    assert!(node.process(8));
+    assert_eq!(6, object.get_value());
+}
+
+/// A CAN FD RPDO which is too short for its mapping is ignored as a whole
+#[serial]
+#[test]
+fn test_fd_short_rpdo_is_ignored() {
+    let _clean = CleanEmcy::new();
+    let od = object_dict4::get_od();
+    let mut node = fd_node();
+    node.process(0);
+    store_nmt(NmtCommandSpecifier::Start);
+    node.process(1);
+    for i in 0..8 {
+        od.object2100().set(i, 0).unwrap();
+    }
+
+    // 48 of the 64 mapped bytes, which cover the first six objects
+    let id = CanId::std(0x200 + FD_NODE_ID as u16);
+    od.node_mbox()
+        .store_message(CanFdMessage::new(id, &[0x11; 48]))
+        .unwrap();
+    assert!(!node.process(2));
+    for i in 0..8 {
+        assert_eq!(0, od.object2100().get(i).unwrap());
+    }
+    assert!(od.node_state().emcy().is_active(emcy_code::PDO_LENGTH));
+}
+
+/// An object which was removed from the mapping of a TPDO does not trigger it any more, and neither
+/// does its event when it is mapped again
+#[serial]
+#[test]
+fn test_unmapped_object_does_not_trigger_tpdo() {
+    let _clean = CleanEmcy::new();
+    let od = object_dict4::get_od();
+    let mbox = od.node_mbox();
+    let mut node = fd_node();
+    node.process(0);
+    let take_frames = || std::iter::from_fn(|| mbox.next_transmit_message()).collect::<Vec<_>>();
+
+    // Reduce TPDO0 from 8 objects to the first one
+    od.object1a00().write(0, &[0]).unwrap();
+    od.object1a00().write(0, &[1]).unwrap();
+    store_nmt(NmtCommandSpecifier::Start);
+    node.process(1);
+    take_frames();
+
+    od.object2000().set_event_flag(8).unwrap();
+    node.process(2);
+    assert_eq!(Vec::<CanFdMessage>::new(), take_frames());
+
+    od.object2000().set_event_flag(1).unwrap();
+    node.process(3);
+    let frames = take_frames();
+    assert_eq!(1, frames.len());
+    assert_eq!(8, frames[0].len());
+
+    // Map all of them again: the event of the time when sub 8 was not mapped is forgotten
+    store_nmt(NmtCommandSpecifier::EnterPreOp);
+    node.process(4);
+    od.object1a00().write(0, &[0]).unwrap();
+    od.object1a00().write(0, &[8]).unwrap();
+    store_nmt(NmtCommandSpecifier::Start);
+    node.process(5);
+    node.process(6);
+    assert_eq!(Vec::<CanFdMessage>::new(), take_frames());
+    od.object2000().set_event_flag(8).unwrap();
+    node.process(7);
+    assert_eq!(64, take_frames()[0].len());
+}
+
+/// Objects which zencan-build refuses in the default mappings are refused at runtime too
+#[serial]
+#[tokio::test]
+async fn test_mapping_of_unsuitable_objects_is_refused() {
+    let _clean = CleanEmcy::new();
+    let od = object_dict4::get_od();
+    let mut bus = SimBus::<CanFdMessage>::new();
+    bus.add_node(od.node_mbox());
+    let mut node = fd_node();
+    let mut client = get_fd_sdo_client(&mut bus, FD_NODE_ID);
+
+    const RPDO0_MAPPING: u16 = 0x1600;
+    const TPDO0_MAPPING: u16 = 0x1A00;
+    /// Mappable to TPDOs only
+    const TPDO_OBJECT: u32 = 0x2001_0040;
+    /// Mappable to RPDOs only
+    const RPDO_OBJECT: u32 = 0x2101_0040;
+    /// The vendor ID, read-only and not mappable
+    const VENDOR_ID: u32 = 0x1018_0120;
+
+    let test_task = move |_ctx: TestContext| async move {
+        for (mapping, accepted, refused) in [
+            (RPDO0_MAPPING, RPDO_OBJECT, [TPDO_OBJECT, VENDOR_ID]),
+            (TPDO0_MAPPING, TPDO_OBJECT, [RPDO_OBJECT, VENDOR_ID]),
+        ] {
+            client.write_u8(mapping, 0, 0).await.unwrap();
+            client.write_u32(mapping, 1, accepted).await.unwrap();
+            for entry in refused {
+                assert_eq!(
+                    SdoClientError::ServerAbort {
+                        index: mapping,
+                        sub: 1,
+                        abort_code: RawAbortCode::Valid(AbortCode::UnnallowedPdo),
+                    },
+                    client.write_u32(mapping, 1, entry).await.unwrap_err()
+                );
+            }
+            // The entry keeps its value
+            assert_eq!(accepted, client.read_u32(mapping, 1).await.unwrap());
+        }
     };
 
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;

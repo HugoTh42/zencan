@@ -60,7 +60,7 @@ pub fn init() {
     let prescaler = NonZeroU8::new(1).unwrap();
     can.apply_config(
         FdCanConfig::default()
-            .set_automatic_retransmit(false)
+            .set_automatic_retransmit(true)
             .set_frame_transmit(timing::FRAME_TRANSMIT)
             .set_data_bit_timing(DataBitTiming {
                 transceiver_delay_compensation: false,

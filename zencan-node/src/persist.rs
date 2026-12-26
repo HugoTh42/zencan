@@ -61,10 +61,11 @@ async fn serialize_object(index: u16, object: &dyn ObjectAccess, sub: u8, reg: &
         // the value changed between the two chunks. This is only a problem for large fields which
         // can be modified on a different thread than `Node::process()` is called. Fixing it
         // requires an object locking mechanism, which may be worth considering in the future.
-        object.read(sub, read_pos, &mut buf).unwrap();
-        let copy_len = data_size as usize - read_pos;
-        read_pos += copy_len;
-        write_bytes(&buf[0..copy_len], reg).await;
+        let chunk_len = (data_size as usize - read_pos).min(CHUNK_SIZE);
+        let chunk = &mut buf[..chunk_len];
+        object.read(sub, read_pos, chunk).unwrap();
+        read_pos += chunk_len;
+        write_bytes(chunk, reg).await;
         if read_pos >= data_size as usize {
             break;
         }
@@ -209,7 +210,8 @@ impl<'a> PersistNodeRef<'a> {
 
         match NodeType::from_byte(data[0]) {
             NodeType::ObjectValue => {
-                if data.len() < 5 {
+                // The value may be empty, as a string can be
+                if data.len() < 4 {
                     return Err(PersistReadError::NodeLengthShort);
                 }
                 Ok(Self::ObjectValue(ObjectValue {
@@ -301,6 +303,12 @@ pub fn restore_stored_objects_ranged(
                                 "Error restoring object 0x{:x}sub{}: {:x}",
                                 restore.index, restore.sub, abort_code as u32
                             );
+                            // The entry of a PDO mapping keeps the value it had, which is not the
+                            // one the stored count is for: leave the count at 0. An entry stored as
+                            // 0 was not set, and is always refused.
+                            if is_pdo_mapping_index(restore.index) && restore.data != [0; 4] {
+                                pending_count = None;
+                            }
                         }
                     } else {
                         warn!(
@@ -478,5 +486,82 @@ mod tests {
             })
         );
         assert_eq!(deser.next(), None);
+    }
+
+    /// Values longer than the serialization chunk, and values as short as a boolean, are saved and
+    /// restored
+    #[test]
+    fn test_save_and_restore_values_of_any_length() {
+        use crate::object_dict::{ByteField, ScalarFieldBool};
+
+        const LEN: usize = 100;
+
+        struct Object {
+            string: NullTermByteField<LEN>,
+            bytes: ByteField<LEN>,
+            boolean: ScalarFieldBool,
+        }
+
+        impl ProvidesSubObjects for Object {
+            fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
+                let info = |data_type| {
+                    SubInfo {
+                        data_type,
+                        ..Default::default()
+                    }
+                    .rw_access()
+                    .persist(true)
+                };
+                match sub {
+                    0 => Some((
+                        SubInfo::MAX_SUB_NUMBER,
+                        const { &ConstField::new(3u8.to_le_bytes()) },
+                    )),
+                    1 => Some((info(DataType::VisibleString(LEN)), &self.string)),
+                    2 => Some((info(DataType::OctetString(LEN)), &self.bytes)),
+                    3 => Some((info(DataType::Boolean), &self.boolean)),
+                    _ => None,
+                }
+            }
+
+            fn object_code(&self) -> ObjectCode {
+                ObjectCode::Record
+            }
+        }
+
+        let object: &'static Object = Box::leak(Box::new(Object {
+            string: NullTermByteField::new([0; LEN]),
+            bytes: ByteField::new([0; LEN]),
+            boolean: ScalarFieldBool::new(false),
+        }));
+        let od = [ODEntry {
+            index: 0x2000,
+            object,
+        }];
+        let bytes: [u8; LEN] = core::array::from_fn(|i| i as u8 + 1);
+
+        // Around the chunk size of 32, and its multiples
+        for len in [0, 1, 31, 32, 33, 63, 64, 65, LEN] {
+            object.string.set_str(&bytes[..len]).unwrap();
+            object.bytes.store(bytes);
+            object.boolean.store(true);
+            let mut saved = Vec::new();
+            serialize(&od, &mut |reader, size| {
+                saved.resize(size, 0);
+                reader.read_exact(&mut saved).unwrap();
+                // Nothing is left over
+                assert_eq!(0, reader.read(&mut [0]).unwrap());
+            });
+
+            object.string.set_str(b"other").unwrap();
+            object.bytes.store([0; LEN]);
+            object.boolean.store(false);
+            restore_stored_objects(&od, &saved);
+            let mut buf = [0; LEN];
+            assert_eq!(Ok(len), od[0].object.read(1, 0, &mut buf));
+            assert_eq!(bytes[..len], buf[..len]);
+            assert_eq!(bytes, object.bytes.load());
+            assert!(object.boolean.load());
+        }
     }
 }

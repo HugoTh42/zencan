@@ -10,8 +10,21 @@ pub struct Heartbeat {
     pub node: u8,
     /// A toggle value which is flipped on every heartbeat
     pub toggle: bool,
-    /// The current NMT state of the node
+    /// The current NMT state of the node, or `Bootup` for the boot-up message
     pub state: NmtState,
+}
+
+impl Heartbeat {
+    /// The NMT state of the node once it has sent this message
+    ///
+    /// This is `state`, except for the boot-up message: its state is `Bootup`, but a node sends it to
+    /// tell that it has entered PreOperational.
+    pub fn node_state(&self) -> NmtState {
+        match self.state {
+            NmtState::Bootup => NmtState::PreOperational,
+            state => state,
+        }
+    }
 }
 
 impl From<Heartbeat> for CanMessage {

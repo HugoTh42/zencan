@@ -121,6 +121,8 @@ struct UploadBlock<'a> {
     index: u16,
     sent_counter: usize,
     last_subblock_size: usize,
+    /// True if the last sub-block reaches the end of the value
+    last_subblock_complete: bool,
     crc: Option<crc16::State<crc16::XMODEM>>,
     sub: u8,
     blksize: u8,
@@ -136,6 +138,9 @@ enum SdoState<'a> {
     UploadBlock(UploadBlock<'a>),
 }
 
+/// Read the sub-block which starts at `offset` into the buffer
+///
+/// Returns its size, and whether it reaches the end of the value.
 fn copy_upload_sublock(
     rx: &SdoComms,
     obj: &dyn ObjectAccess,
@@ -161,7 +166,10 @@ fn copy_upload_sublock(
     // larger than the buffer, and so the read size may change. If large objects are
     // written during an SDO transfer, it is possible for the client to receive a
     // torn read, which is some combination of multiple values.
-    let complete = read_size != buf.len();
+    //
+    // The last segment of the value must be flagged as such when it is sent, so when the buffer is
+    // full, look for more data after it.
+    let complete = read_size != buf.len() || obj.read(sub, offset + read_size, &mut [0])? == 0;
 
     Ok((read_size, complete))
 }
@@ -173,7 +181,15 @@ impl<'a> SdoState<'a> {
         elapsed_us: u32,
         od: &'a dyn ObjectLookup<'a>,
     ) -> SdoResult<'a> {
-        match self {
+        // The client may give up while the segments of a block upload are being sent. It may even have
+        // made another request already.
+        let state = if rx.state() == ReceiverState::BlockSendAborted {
+            rx.set_state(ReceiverState::Normal);
+            &SdoState::Idle
+        } else {
+            self
+        };
+        match state {
             SdoState::Idle => Self::idle(od, rx),
             SdoState::DownloadSegmented(state) => Self::download_segmented(state, rx, elapsed_us),
             SdoState::UploadSegmented(state) => Self::upload_segmented(state, rx, elapsed_us),
@@ -374,12 +390,18 @@ impl<'a> SdoState<'a> {
                         sub,
                         crc,
                         last_subblock_size: 0,
+                        last_subblock_complete: false,
                         sent_counter: 0,
                         object: obj,
                         index,
                         blksize,
                     }),
                 )
+            }
+            // Neither has a response. The first is the end of a block upload, which is over for the
+            // server since it sent the CRC. The second may cross the last response of a transfer.
+            SdoRequest::EndBlockUpload | SdoRequest::Abort { .. } => {
+                SdoResult::no_response(SdoState::Idle)
             }
             _ => SdoResult::abort(0, 0, AbortCode::InvalidCommandSpecifier),
         }
@@ -794,6 +816,7 @@ impl<'a> SdoState<'a> {
                     SdoResult::block_segments_queued(SdoState::UploadBlock(UploadBlock {
                         sent_counter: read_size,
                         last_subblock_size: read_size,
+                        last_subblock_complete: send_complete,
                         ..state
                     }))
                 }
@@ -828,87 +851,59 @@ impl<'a> SdoState<'a> {
                     match req {
                         SdoRequest::ConfirmBlock { ackseq, blksize } => {
                             // A sub-block always has one segment, also when it has no data
-                            let expected_ackseq = state.last_subblock_size.div_ceil(7).max(1);
-
-                            if ackseq != expected_ackseq as u8 {
-                                let offset = state.sent_counter - state.last_subblock_size;
-
-                                // Failed to receive all blocks. Re-send subblock. It is added to
-                                // the CRC once it is acknowledged.
-                                let (read_size, send_complete) = match copy_upload_sublock(
-                                    rx,
-                                    state.object,
+                            let segments = state.last_subblock_size.div_ceil(7).max(1);
+                            let acked_segments = ackseq as usize;
+                            if acked_segments > segments {
+                                return SdoResult::abort(
+                                    state.index,
                                     state.sub,
-                                    blksize,
-                                    offset,
-                                ) {
-                                    Ok(result) => result,
-                                    Err(abort_code) => {
-                                        return SdoResult::abort(
-                                            state.index,
-                                            state.sub,
-                                            abort_code,
-                                        );
-                                    }
-                                };
-
-                                rx.begin_block_upload(read_size, send_complete);
-                                SdoResult::block_segments_queued(SdoState::UploadBlock(
-                                    UploadBlock {
-                                        // The client may have changed the block size, so the
-                                        // sub-block sent again can have another length
-                                        sent_counter: offset + read_size,
-                                        blksize,
-                                        last_subblock_size: read_size,
-                                        ..state
-                                    },
-                                ))
-                            } else {
-                                let offset = state.sent_counter;
-                                // The sub-block was received: add it to the CRC, while the buffer still
-                                // holds it
-                                if let Some(crc) = state.crc.as_mut() {
-                                    crc.update(&rx.borrow_buffer()[..state.last_subblock_size]);
-                                }
-                                let (read_size, send_complete) = match copy_upload_sublock(
-                                    rx,
-                                    state.object,
-                                    state.sub,
-                                    blksize,
-                                    offset,
-                                ) {
-                                    Ok(result) => result,
-                                    Err(abort_code) => {
-                                        return SdoResult::abort(
-                                            state.index,
-                                            state.sub,
-                                            abort_code,
-                                        );
-                                    }
-                                };
-
-                                if read_size > 0 {
-                                    rx.begin_block_upload(read_size, send_complete);
-                                    SdoResult::block_segments_queued(SdoState::UploadBlock(
-                                        UploadBlock {
-                                            sent_counter: offset + read_size,
-                                            blksize,
-                                            last_subblock_size: read_size,
-                                            ..state
-                                        },
-                                    ))
-                                } else {
-                                    rx.set_state(ReceiverState::Normal);
-                                    let n = 7 - (state.last_subblock_size % 7) as u8;
-                                    SdoResult::response(
-                                        SdoResponse::BlockUploadEnd {
-                                            n,
-                                            crc: state.crc.map(|c| c.get()).unwrap_or(0),
-                                        },
-                                        SdoState::Idle,
-                                    )
-                                }
+                                    AbortCode::InvalidSequenceNumber,
+                                );
                             }
+
+                            // The client keeps the segments up to ackseq: add them to the CRC, while
+                            // the buffer still holds them. The next sub-block starts after them, so
+                            // that it repeats those which the client missed, if any.
+                            let acked_size = (acked_segments * 7).min(state.last_subblock_size);
+                            if let Some(crc) = state.crc.as_mut() {
+                                crc.update(&rx.borrow_buffer()[..acked_size]);
+                            }
+
+                            if acked_segments == segments && state.last_subblock_complete {
+                                rx.set_state(ReceiverState::Normal);
+                                return SdoResult::response(
+                                    SdoResponse::BlockUploadEnd {
+                                        // The unused bytes of the last segment
+                                        n: (segments * 7 - state.last_subblock_size) as u8,
+                                        crc: state.crc.map(|c| c.get()).unwrap_or(0),
+                                    },
+                                    SdoState::Idle,
+                                );
+                            }
+                            let offset = state.sent_counter - state.last_subblock_size + acked_size;
+
+                            let (read_size, send_complete) = match copy_upload_sublock(
+                                rx,
+                                state.object,
+                                state.sub,
+                                blksize,
+                                offset,
+                            ) {
+                                Ok(result) => result,
+                                Err(abort_code) => {
+                                    return SdoResult::abort(state.index, state.sub, abort_code);
+                                }
+                            };
+
+                            rx.begin_block_upload(read_size, send_complete);
+                            SdoResult::block_segments_queued(SdoState::UploadBlock(UploadBlock {
+                                sent_counter: offset + read_size,
+                                // The client may have changed the block size
+                                blksize,
+                                last_subblock_size: read_size,
+                                last_subblock_complete: send_complete,
+                                ..state
+                            }))
                         }
                         SdoRequest::Abort {
                             index: _,
@@ -930,7 +925,6 @@ impl<'a> SdoState<'a> {
                     SdoResult::no_response(SdoState::UploadBlock(state))
                 }
             }
-            ReceiverState::BlockSendAborted => todo!(),
             _ => SdoResult::abort(state.index, state.sub, AbortCode::InvalidCommandSpecifier),
         }
     }
@@ -1528,6 +1522,184 @@ mod tests {
             ),
             comms.next_transmit_message()
         );
+    }
+
+    /// After a lost segment, the client keeps those which came before it, and the next sub-block
+    /// starts with the lost one
+    #[test]
+    fn test_block_upload_resumes_after_ackseq() {
+        let buffer = Box::leak(Box::new([0; SDO_BUFFER_SIZE]));
+        let mut server = SdoServer::new();
+        let comms = SdoComms::new(buffer);
+        let od = test_od();
+
+        // More than one full sub-block of 127 segments
+        let write_data: [u8; SUB1_SIZE] = core::array::from_fn(|i| (i as u8).max(1));
+        od.find_object(0x1000)
+            .unwrap()
+            .write(1, &write_data)
+            .unwrap();
+        let crc = crc16::State::<crc16::XMODEM>::calculate(&write_data);
+
+        // What a client does: keep the segments up to ackseq, and ask for the others. It loses
+        // some of the first sub-block, all of the next one, and some of the last one.
+        let mut received = Vec::new();
+        start_block_upload(&mut server, &comms, od);
+        for ackseq in [2, 0, 127, 5] {
+            let (data, segments) = take_subblock(&comms);
+            assert!(ackseq <= segments);
+            received.extend_from_slice(&data[..ackseq as usize * 7]);
+            confirm_block(&mut server, &comms, od, ackseq);
+        }
+        let (data, segments) = take_subblock(&comms);
+        received.extend_from_slice(&data);
+        confirm_block(&mut server, &comms, od, segments);
+
+        let n = 7 - (SUB1_SIZE % 7);
+        received.truncate(received.len() - n);
+        assert_eq!(write_data.as_slice(), received);
+        assert_eq!(
+            Some(SdoResponse::BlockUploadEnd { n: n as u8, crc }.to_bytes()),
+            comms.next_transmit_message()
+        );
+    }
+
+    /// A client cannot acknowledge more segments than it was sent
+    #[test]
+    fn test_block_upload_with_ackseq_too_high_is_aborted() {
+        let buffer = Box::leak(Box::new([0; SDO_BUFFER_SIZE]));
+        let mut server = SdoServer::new();
+        let comms = SdoComms::new(buffer);
+        let od = test_od();
+        od.find_object(0x1000).unwrap().write(1, &[1; 20]).unwrap();
+
+        start_block_upload(&mut server, &comms, od);
+        assert_eq!(3, take_subblock(&comms).1);
+        confirm_block(&mut server, &comms, od, 4);
+        assert_eq!(
+            Some(SdoResponse::abort(0x1000, 1, AbortCode::InvalidSequenceNumber).to_bytes()),
+            comms.next_transmit_message()
+        );
+
+        // The server is ready for another transfer
+        start_block_upload(&mut server, &comms, od);
+        assert_eq!(3, take_subblock(&comms).1);
+    }
+
+    /// Upload sub 1 the way a client does, with sub-blocks of `blksize` segments, and return its
+    /// value
+    ///
+    /// This checks that the last segment, and only it, is flagged as such, and the CRC.
+    fn block_upload(
+        server: &mut SdoServer<'static>,
+        comms: &SdoComms,
+        od: &'static dyn ObjectLookup<'static>,
+        blksize: u8,
+    ) -> Vec<u8> {
+        let mut request = |request: SdoRequest| {
+            comms.handle_req(&request.to_bytes());
+            server.process(comms, 0, od);
+        };
+        request(SdoRequest::initiate_block_upload(
+            0x1000, 1, true, blksize, 0,
+        ));
+        comms.next_transmit_message().unwrap();
+        request(SdoRequest::StartBlockUpload);
+
+        let mut data = Vec::new();
+        loop {
+            let mut complete = false;
+            let mut ackseq = 0;
+            while let Some(msg) = comms.next_transmit_message() {
+                assert!(!complete, "segment after the last one");
+                let segment = BlockSegment::try_from(msg.as_slice()).unwrap();
+                ackseq += 1;
+                assert_eq!(ackseq, segment.seqnum);
+                data.extend_from_slice(&segment.data);
+                complete = segment.c;
+            }
+            assert!(complete || ackseq == blksize, "short sub-block");
+            request(SdoRequest::ConfirmBlock { ackseq, blksize });
+            if complete {
+                break;
+            }
+        }
+        let resp: SdoResponse = comms.next_transmit_message().unwrap().try_into().unwrap();
+        let SdoResponse::BlockUploadEnd { n, crc } = resp else {
+            panic!("Unexpected response {resp:?}");
+        };
+        let sent = data.len();
+        data.truncate(sent - n as usize);
+        // No segment without data, except for an empty value
+        assert_eq!(data.len().div_ceil(7).max(1) * 7, sent);
+        assert_eq!(crc16::State::<crc16::XMODEM>::calculate(&data), crc);
+
+        // The client closes the transfer, which has no response
+        request(SdoRequest::EndBlockUpload);
+        assert_eq!(None, comms.next_transmit_message());
+        data
+    }
+
+    /// Values of any length are uploaded, including those which fill their last segment, or their
+    /// last sub-block
+    #[test]
+    fn test_block_upload_of_any_length() {
+        let buffer = Box::leak(Box::new([0; SDO_BUFFER_SIZE]));
+        let mut server = SdoServer::new();
+        let comms = SdoComms::new(buffer);
+        let od = test_od();
+        let value: [u8; SUB1_SIZE] = core::array::from_fn(|i| (i as u8).max(1));
+
+        for (blksize, lengths) in [
+            (
+                127,
+                vec![0, 1, 6, 7, 8, 14, 882, 888, 889, 890, 896, SUB1_SIZE],
+            ),
+            (1, (0..=22).collect()),
+            (2, (0..=43).collect()),
+        ] {
+            for len in lengths {
+                let object = od.find_object(0x1000).unwrap();
+                object.write(1, &value[..len]).unwrap();
+                let data = block_upload(&mut server, &comms, od, blksize);
+                assert_eq!(value[..len], data, "{len} bytes, blksize {blksize}");
+            }
+        }
+    }
+
+    /// A client can abort a block upload while the segments are being sent, and start again
+    #[test]
+    fn test_abort_while_sending_a_subblock() {
+        let buffer = Box::leak(Box::new([0; SDO_BUFFER_SIZE]));
+        let mut server = SdoServer::new();
+        let comms = SdoComms::new(buffer);
+        let od = test_od();
+        od.find_object(0x1000).unwrap().write(1, &[1; 20]).unwrap();
+        let abort = SdoRequest::abort(0x1000, 1, AbortCode::GeneralError).to_bytes();
+
+        start_block_upload(&mut server, &comms, od);
+        assert!(comms.next_transmit_message().is_some());
+        assert!(comms.handle_req(&abort));
+        // The segments which were left are not sent, and an abort has no response
+        assert_eq!(None, comms.next_transmit_message());
+        server.process(&comms, 0, od);
+        assert_eq!(None, comms.next_transmit_message());
+        assert_eq!(vec![1; 20], block_upload(&mut server, &comms, od, 127));
+
+        // The next request may come before the server had a chance to process the abort
+        start_block_upload(&mut server, &comms, od);
+        comms.handle_req(&abort);
+        comms.handle_req(&SdoRequest::initiate_upload(0x1000, 0).to_bytes());
+        server.process(&comms, 0, od);
+        assert_eq!(
+            Some(SdoResponse::expedited_upload(0x1000, 0, &[1]).to_bytes()),
+            comms.next_transmit_message()
+        );
+
+        // An abort which comes once the transfer is over has no response either
+        comms.handle_req(&abort);
+        server.process(&comms, 0, od);
+        assert_eq!(None, comms.next_transmit_message());
     }
 
     /// An empty value is uploaded as one segment without data

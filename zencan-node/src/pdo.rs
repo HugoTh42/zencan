@@ -11,6 +11,10 @@
 //! The default PDO COB ID may be specified as an absolute value, or it may be offset by the node ID
 //! at runtime.
 //!
+//! An object can only be mapped, by default or at runtime, if its `pdo_mapping` in the device config
+//! allows it for the direction of the PDO, and if its access type does: an RPDO writes the object, a
+//! TPDO reads it.
+//!
 //! Each PDO maps up to 8 objects by default ([`N_MAPPING_PARAMS`]). `max_mappings` sets another
 //! limit, from 1 to 64, for all the PDOs of the device.
 //!
@@ -110,10 +114,6 @@ pub(crate) struct StoredMappingEntry<'a> {
 }
 
 impl<'a> StoredMappingEntry<'a> {
-    pub fn is_valid(&self) -> bool {
-        self.object.is_some()
-    }
-
     /// Return a MappingEntry if this StoredMappingEntry is configured
     pub fn try_get_valid_entry(&self) -> Option<MappingEntry<'a>> {
         if self.object.is_some() {
@@ -160,6 +160,8 @@ impl<'a> PdoDefaults<'a> {
     const VALID_FLAG: usize = 1;
     const RTR_DISABLED_FLAG: usize = 2;
     const IS_EXTENDED_FLAG: usize = 3;
+    const RPDO_FLAG: usize = 4;
+    const TPDO_FLAG: usize = 5;
 
     /// The PDO defaults used when no other defaults are configured
     pub const DEFAULT: PdoDefaults<'a> = Self {
@@ -200,6 +202,38 @@ impl<'a> PdoDefaults<'a> {
             transmission_type,
             mappings,
         }
+    }
+
+    /// Mark these as the defaults of an RPDO, which only accepts objects an RPDO can write
+    ///
+    /// The generated code marks all its PDOs. A PDO which is marked neither as an RPDO nor as a
+    /// TPDO accepts any object, whatever its access type and its `pdo_mapping`.
+    pub const fn for_rpdo(mut self) -> Self {
+        self.flags |= 1 << Self::RPDO_FLAG;
+        self
+    }
+
+    /// Mark these as the defaults of a TPDO, which only accepts objects a TPDO can read
+    ///
+    /// See [`for_rpdo`](Self::for_rpdo).
+    pub const fn for_tpdo(mut self) -> Self {
+        self.flags |= 1 << Self::TPDO_FLAG;
+        self
+    }
+
+    /// Return true if the sub object may be mapped to the PDO
+    ///
+    /// This is the check zencan-build makes on the default mappings.
+    fn accepts(&self, sub_info: &SubInfo) -> bool {
+        let SubInfo {
+            pdo_mapping,
+            access_type,
+            ..
+        } = sub_info;
+        let rpdo_ok = pdo_mapping.supports_rpdo() && access_type.is_writable();
+        let tpdo_ok = pdo_mapping.supports_tpdo() && access_type.is_readable();
+        (self.flags & (1 << Self::RPDO_FLAG) == 0 || rpdo_ok)
+            && (self.flags & (1 << Self::TPDO_FLAG) == 0 || tpdo_ok)
     }
 
     pub const fn valid(&self) -> bool {
@@ -420,6 +454,16 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
         })
     }
 
+    /// Drop the received frame which waits to be processed, unless the node is Operational
+    ///
+    /// PDOs only exist in the Operational state. A frame received in another state must not be
+    /// applied when the node becomes Operational, as its data may be long out of date by then.
+    pub(crate) fn discard_frame_unless_operational(&self) {
+        if self.nmt_state() != NmtState::Operational {
+            self.data.buffered_value.store(None);
+        }
+    }
+
     pub(crate) fn take_frame(&self) -> Option<F> {
         critical_section::with(|cs| {
             let data = self.data.buffered_value.borrow(cs).take()?;
@@ -487,16 +531,9 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
             return false;
         }
 
-        for i in 0..self.data.mapping_params.len() {
-            let param = self.data.mapping_params[i].load();
-            if !param.is_valid() {
-                break;
-            }
-            if param.object.unwrap().read_event_flag(param.sub) {
-                return true;
-            }
-        }
-        false
+        // The entries above the count, left over from an earlier mapping, do not trigger the PDO
+        self.active_entries()
+            .any(|param| param.object.read_event_flag(param.sub))
     }
 
     fn nmt_state(&self) -> NmtState {
@@ -504,6 +541,8 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
     }
 
     pub(crate) fn clear_events(&self) {
+        // This includes the entries above the count: an event of an object which is not mapped any
+        // more must not trigger the PDO it is mapped to later
         for i in 0..self.data.mapping_params.len() {
             let param = self.data.mapping_params[i].load();
             if let Some(map_entry) = param.try_get_valid_entry() {
@@ -512,55 +551,66 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
         }
     }
 
-    pub(crate) fn store_pdo_data(&self, data: &[u8]) {
-        let mut offset = 0;
-        let valid_maps = self.data.valid_maps.load() as usize;
-        for (i, param) in self.data.mapping_params.iter().enumerate() {
-            if i >= valid_maps {
-                break;
+    /// The active mapping entries
+    ///
+    /// The count may cover entries which were never written: this stops at the first of them.
+    pub(crate) fn active_entries(&self) -> impl Iterator<Item = MappingEntry<'a>> + '_ {
+        (0..M).map_while(|i| self.active_entry(i))
+    }
+
+    // Out of line, as it is used by all the loops over the mapping
+    #[inline(never)]
+    fn active_entry(&self, i: usize) -> Option<MappingEntry<'a>> {
+        critical_section::with(|cs| {
+            if i >= self.data.valid_maps.borrow(cs).get() as usize {
+                return None;
             }
-            if let Some(param) = param.load().try_get_valid_entry() {
-                let length = param.length as usize;
-                if offset + length > data.len() {
-                    break;
-                }
-                let data_to_write = &data[offset..offset + length];
-                // validity of the mappings must be validated during write, so that error here is not
-                // possible
-                param.object.write(param.sub, data_to_write).ok();
-                offset += length;
-            } else {
-                // The first N params will be valid. If a None is reached, all remaining will be
-                // None
-                break;
-            }
+            let param = self.data.mapping_params.get(i)?;
+            param.borrow(cs).get().try_get_valid_entry()
+        })
+    }
+
+    /// Write the data of a received PDO to the mapped objects
+    ///
+    /// Returns false, and writes nothing, if there is less data than the mapped objects need: CiA
+    /// 301 has such a PDO ignored as a whole. Data in excess is ignored, which includes the padding
+    /// of a CAN FD frame.
+    pub(crate) fn store_pdo_data(&self, data: &[u8]) -> bool {
+        let mapped_len: usize = self
+            .active_entries()
+            .map(|entry| entry.length as usize)
+            .sum();
+        if data.len() < mapped_len {
+            return false;
         }
+        let mut rest = data;
+        for entry in self.active_entries() {
+            // The mapping cannot change while the node is Operational, so the length was checked
+            let Some((value, next)) = rest.split_at_checked(entry.length as usize) else {
+                break;
+            };
+            // validity of the mappings must be validated during write, so that error here is not
+            // possible
+            entry.object.write(entry.sub, value).ok();
+            rest = next;
+        }
+        true
     }
 
     pub(crate) fn send_pdo(&self) {
         // The mapped objects are read straight into the payload buffer, which has room for one
         // full frame of the PDO's frame type
         let mut payload = F::PdoPayload::default();
-        let valid_maps = self.data.valid_maps.load() as usize;
-        for (i, param) in self.data.mapping_params.iter().enumerate() {
-            if i >= valid_maps {
+        for entry in self.active_entries() {
+            // The mapping is checked against the frame capacity when its count is written, and
+            // cannot change while the count is not 0. This only guards against mapping state set by
+            // other means.
+            let Some(dest) = payload.extend_zeroed(entry.length as usize) else {
                 break;
-            }
-            if let Some(param) = param.load().try_get_valid_entry() {
-                // The mapping is checked against the frame capacity when its count is written, and
-                // cannot change while the count is not 0. This only guards against mapping state
-                // set by other means.
-                let Some(dest) = payload.extend_zeroed(param.length as usize) else {
-                    break;
-                };
-                // validity of the mappings must be validated during write, so that error here is not
-                // possible
-                param.object.read(param.sub, 0, dest).ok();
-            } else {
-                // The first N params will be valid. If a None is reached, all remaining will be
-                // None
-                break;
-            }
+            };
+            // validity of the mappings must be validated during write, so that error here is not
+            // possible
+            entry.object.read(entry.sub, 0, dest).ok();
         }
         // If there is an old value here which has not been sent yet, replace it with the latest
         // Data will be sent by mbox in message handling thread.
@@ -591,8 +641,8 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
     /// a reference to the mapped object for faster access when
     /// sending/receiving PDOs.
     ///
-    /// This function may fail if the mapped object doesn't exist, or if it is
-    /// too short.
+    /// This function may fail if the mapped object doesn't exist, if it cannot be mapped to this
+    /// PDO, or if it is too short.
     fn try_create_mapping_entry(
         &'a self,
         mapping: PdoMapping,
@@ -609,6 +659,9 @@ impl<'a, F: NodeFrame, const M: usize> Pdo<'a, F, M> {
         }
         let object = self.od.find_object(index).ok_or(AbortCode::NoSuchObject)?;
         let sub_info = object.sub_info(sub)?;
+        if !self.defaults.accepts(&sub_info) {
+            return Err(AbortCode::UnnallowedPdo);
+        }
         if sub_info.size() < length as usize / 8 {
             return Err(AbortCode::IncompatibleParameter);
         }
@@ -1848,5 +1901,154 @@ mod tests {
         pdo.send_pdo();
         let expected: Vec<u8> = (1..=64).collect();
         assert_eq!(expected.as_slice(), pdo.take_frame().unwrap().data());
+    }
+
+    /// An RPDO with less data than its mapping needs writes nothing, one with more data is applied
+    #[test]
+    fn test_short_rpdo_is_not_applied() {
+        const MAPPINGS: [u32; 2] = [mapping(0x2000, 64), mapping(0x2100, 16)];
+        let od = WideOd::new();
+        let pdo = wide_pdo::<CanFdMessage>(od, &MAPPINGS);
+        let values = || {
+            (
+                od.u64_objects[0].value.load(),
+                od.u16_object.value.load() as u64,
+            )
+        };
+        let before = values();
+
+        for len in 0..10 {
+            assert!(!pdo.store_pdo_data(&[7; 64][..len]), "{len} bytes");
+            assert_eq!(before, values());
+        }
+        assert!(pdo.store_pdo_data(&[7; 10]));
+        assert_eq!((0x0707_0707_0707_0707, 0x0707), values());
+        assert!(pdo.store_pdo_data(&[9; 12]));
+        assert_eq!((0x0909_0909_0909_0909, 0x0909), values());
+    }
+
+    /// One u8 object for each access type and PDO mapping, at 0x4000 + 16 * access + mapping
+    struct AccessOd {
+        objects: Vec<(u16, &'static AccessObject)>,
+    }
+
+    struct AccessObject {
+        info: SubInfo,
+        value: ScalarFieldU8,
+    }
+
+    impl ProvidesSubObjects for AccessObject {
+        fn get_sub_object(&self, sub: u8) -> Option<(SubInfo, &dyn SubObjectAccess)> {
+            (sub == 0).then_some((self.info, &self.value))
+        }
+
+        fn object_code(&self) -> ObjectCode {
+            ObjectCode::Var
+        }
+    }
+
+    const ACCESS_TYPES: [AccessType; 4] = [
+        AccessType::Ro,
+        AccessType::Wo,
+        AccessType::Rw,
+        AccessType::Const,
+    ];
+    const PDO_MAPPINGS: [PdoMappable; 4] = [
+        PdoMappable::None,
+        PdoMappable::Rpdo,
+        PdoMappable::Tpdo,
+        PdoMappable::Both,
+    ];
+
+    impl AccessOd {
+        fn new() -> &'static Self {
+            let mut objects = Vec::new();
+            for (i, access_type) in ACCESS_TYPES.into_iter().enumerate() {
+                for (j, pdo_mapping) in PDO_MAPPINGS.into_iter().enumerate() {
+                    let info = SubInfo {
+                        data_type: DataType::UInt8,
+                        access_type,
+                        pdo_mapping,
+                        persist: false,
+                    };
+                    let value = ScalarFieldU8::new(0);
+                    objects.push((
+                        0x4000 + 16 * i as u16 + j as u16,
+                        &*Box::leak(Box::new(AccessObject { info, value })),
+                    ));
+                }
+            }
+            Box::leak(Box::new(Self { objects }))
+        }
+    }
+
+    impl ObjectLookup<'static> for AccessOd {
+        fn find_object(&self, index: u16) -> Option<&'static dyn ObjectAccess> {
+            let (_, object) = self.objects.iter().find(|(i, _)| *i == index)?;
+            Some(*object)
+        }
+    }
+
+    /// Check which objects of an [`AccessOd`] a PDO with the given defaults accepts
+    fn check_mappable(
+        defaults: PdoDefaults<'static>,
+        expected: impl Fn(AccessType, PdoMappable) -> bool,
+    ) {
+        let od = AccessOd::new();
+        let data = Box::leak(Box::new(PdoData::new()));
+        let defaults = Box::leak(Box::new(defaults));
+        let pdo = Box::leak(Box::new(Pdo::new(od, preoperational(), data, defaults)));
+        let obj = PdoMappingObject::new(pdo);
+        for (index, object) in &od.objects {
+            let info = object.info;
+            let result = if expected(info.access_type, info.pdo_mapping) {
+                Ok(())
+            } else {
+                Err(AbortCode::UnnallowedPdo)
+            };
+            assert_eq!(result, write_entry(&obj, 1, mapping(*index, 8)), "{info:?}");
+        }
+    }
+
+    /// A PDO only accepts the objects which zencan-build accepts in its default mappings
+    #[test]
+    fn test_runtime_mapping_checks_access_and_direction() {
+        check_mappable(PdoDefaults::DEFAULT.for_rpdo(), |access, mappable| {
+            matches!(access, AccessType::Wo | AccessType::Rw)
+                && matches!(mappable, PdoMappable::Rpdo | PdoMappable::Both)
+        });
+        check_mappable(PdoDefaults::DEFAULT.for_tpdo(), |access, mappable| {
+            !matches!(access, AccessType::Wo)
+                && matches!(mappable, PdoMappable::Tpdo | PdoMappable::Both)
+        });
+        // A PDO built by hand, without a direction, accepts them all
+        check_mappable(PdoDefaults::DEFAULT, |_, _| true);
+    }
+
+    /// When a stored mapping entry is refused, the PDO does not run with the default entry which is
+    /// still in its place
+    #[test]
+    fn test_restore_with_a_refused_entry_leaves_the_mapping_inactive() {
+        // Stored: 0x2000 and 0x2100
+        let od = WideOd::new();
+        let pdo = wide_pdo::<CanMessage>(od, &[]);
+        let table = od_table(PdoMappingObject::new(pdo));
+        table[0]
+            .object
+            .write(1, &mapping(0x2000, 8).to_le_bytes())
+            .unwrap();
+        table[0]
+            .object
+            .write(2, &mapping(0x2100, 8).to_le_bytes())
+            .unwrap();
+        table[0].object.write(0, &[2]).unwrap();
+        let saved = save(table);
+
+        // Restored into a device which has neither of them, and maps two others by default
+        const DEFAULTS: [u32; 2] = byte_mappings();
+        let pdo = sized_pdo::<CanMessage, 8>(ByteOd::new(), &DEFAULTS, preoperational());
+        let table = od_table(PdoMappingObject::new(pdo));
+        crate::restore_stored_objects(table, &saved);
+        assert_eq!(0, pdo.data.valid_maps.load());
     }
 }
