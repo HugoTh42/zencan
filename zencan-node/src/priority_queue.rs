@@ -3,26 +3,29 @@ use core::{cell::RefCell, mem::MaybeUninit};
 
 use critical_section::Mutex;
 
+/// A slot of the queue: the priority of its item, with bit 31 set when the slot is occupied
 #[derive(Clone, Copy, Debug)]
 struct Prio<T: Copy>(u32, MaybeUninit<T>);
 
 impl<T: Copy> Prio<T> {
-    const EMPTY: Prio<T> = Prio(1 << 31, MaybeUninit::uninit());
+    const OCCUPIED: u32 = 1 << 31;
+
+    // All zeros, so that an empty queue in a static goes to .bss and takes no flash
+    const EMPTY: Prio<T> = Prio(0, MaybeUninit::uninit());
 
     pub fn new(prio: u32, value: T) -> Self {
-        let prio = prio & 0x7FFFFFFF;
-        Self(prio, MaybeUninit::new(value))
+        Self(prio | Self::OCCUPIED, MaybeUninit::new(value))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0 & (1 << 31) != 0
+        self.0 & Self::OCCUPIED == 0
     }
 
     pub fn prio(&self) -> Option<u32> {
         if self.is_empty() {
             None
         } else {
-            Some(self.0)
+            Some(self.0 & !Self::OCCUPIED)
         }
     }
 
@@ -42,8 +45,11 @@ impl<T: Copy> Prio<T> {
 }
 
 /// A simple prioritized queue
+///
+/// Items of equal priority are read in the order they were written.
 #[derive(Debug)]
 pub struct PriorityQueue<const N: usize, T: Copy> {
+    /// The items, in arrival order, followed by the free slots
     buffer: Mutex<RefCell<[Prio<T>; N]>>,
 }
 
@@ -84,9 +90,21 @@ where
         })
     }
 
+    /// Returns true if there is no room for another item
+    pub fn is_full(&self) -> bool {
+        critical_section::with(|cs| {
+            // The free slots are the last ones
+            self.buffer
+                .borrow_ref(cs)
+                .last()
+                .is_none_or(|slot| !slot.is_empty())
+        })
+    }
+
     /// Remove the queue item with the lowest priority value
     ///
-    /// Returns: The item with the lowest priority value in the queue, or None if the queue is empty
+    /// Returns: The item with the lowest priority value in the queue, or None if the queue is empty.
+    /// Among items of equal priority, this is the one which was written first.
     pub fn pop(&self) -> Option<T> {
         critical_section::with(|cs| {
             let mut min_prio = u32::MAX;
@@ -102,7 +120,14 @@ where
                 }
             }
 
-            selected_index.map(|i| buffer[i].take())?
+            selected_index.map(|i| {
+                let value = buffer[i].take();
+                // Close the gap, so that the items stay in arrival order
+                for j in i + 1..N {
+                    buffer.swap(j - 1, j);
+                }
+                value
+            })?
         })
     }
 }
@@ -126,5 +151,51 @@ mod test {
         assert_eq!(Some(1), queue.pop());
         assert_eq!(Some(2), queue.pop());
         assert_eq!(Some(3), queue.pop());
+        assert_eq!(None, queue.pop());
+    }
+
+    /// Items of equal priority are read in arrival order, also when slots were freed in between
+    #[test]
+    fn test_equal_priorities_stay_in_order() {
+        let queue: PriorityQueue<4, u8> = PriorityQueue::new();
+
+        // An item of a higher priority leaves a gap before the others
+        queue.push(5, 0).unwrap();
+        queue.push(10, 1).unwrap();
+        queue.push(10, 2).unwrap();
+        assert_eq!(Some(0), queue.pop());
+        queue.push(10, 3).unwrap();
+        queue.push(10, 4).unwrap();
+        assert_eq!(Some(1), queue.pop());
+        queue.push(10, 5).unwrap();
+        for expected in 2..=5 {
+            assert_eq!(Some(expected), queue.pop());
+        }
+        assert_eq!(None, queue.pop());
+    }
+
+    /// The whole range of priorities is usable, including 0
+    #[test]
+    fn test_extreme_priorities() {
+        let queue: PriorityQueue<2, u8> = PriorityQueue::new();
+        queue.push(0x7FFF_FFFF, 1).unwrap();
+        queue.push(0, 0).unwrap();
+        assert_eq!(Some(0), queue.pop());
+        assert_eq!(Some(1), queue.pop());
+        assert_eq!(None, queue.pop());
+    }
+
+    #[test]
+    fn test_is_full() {
+        let queue: PriorityQueue<2, u8> = PriorityQueue::new();
+        assert!(!queue.is_full());
+        queue.push(1, 0).unwrap();
+        assert!(!queue.is_full());
+        queue.push(2, 1).unwrap();
+        assert!(queue.is_full());
+        // Whichever item leaves, there is room again
+        queue.pop();
+        assert!(!queue.is_full());
+        assert!(PriorityQueue::<0, u8>::new().is_full());
     }
 }

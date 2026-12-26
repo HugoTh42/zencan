@@ -64,7 +64,7 @@ impl<S: AsyncCanSender, R: AsyncCanReceiver> NmtMaster<S, R> {
         };
 
         if let ZencanMessage::Heartbeat(heartbeat) = open_msg {
-            self.handle_heartbeat(heartbeat.node, heartbeat.state)
+            self.handle_heartbeat(heartbeat.node, heartbeat.node_state())
         }
     }
 
@@ -256,6 +256,17 @@ mod tests {
                 (3, NmtState::Operational),
             ]
         );
+    }
+
+    /// A node which sends its boot-up message has entered PreOperational
+    #[tokio::test]
+    async fn boot_up_message_means_preoperational() {
+        let (mut master, bus, _) = mock_master();
+
+        bus.send(heartbeat(1, NmtState::Operational)).await.unwrap();
+        assert_eq!(NmtState::Operational, master.get_nodes()[0].state);
+        bus.send(heartbeat(1, NmtState::Bootup)).await.unwrap();
+        assert_eq!(NmtState::PreOperational, master.get_nodes()[0].state);
     }
 
     #[tokio::test]

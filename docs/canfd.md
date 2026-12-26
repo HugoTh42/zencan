@@ -69,6 +69,11 @@ and with it:
 | esp-node             | 477276 → 476000       | 1824 → 1816  | 4172 → 4140  | 5996 → 5956      |
 | stm32l5-minimal (fd) | 35210 (new)           | 356          | 2984         | 3340             |
 
+These figures date from the addition of CAN FD, and have not been updated since. The fixes made later
+(see the changelog of zencan-node) add 0.2 to 0.7 kB of text and take 16 bytes off the RAM. They also
+move the transmit queue from data to BSS, which takes 100 bytes off the flash image of a classic node
+and 324 bytes off that of a CAN FD node.
+
 Every classic build uses less RAM. TPDOs are now read straight into a zero-initialized buffer, which
 removes a stack array, a copy and a panic path. `Option<PdoBuffer<8>>` is 10 bytes, against 16 for
 the `Option<heapless::Vec<u8, 8>>` it replaces; after alignment, each PDO is 4 bytes smaller (the
@@ -111,12 +116,18 @@ mapping count (sub 0 of 0x1600+ or 0x1A00+) whose entries exceed one frame is re
 code 0x06040042 (`PdoTooLong`), in both formats. So is a count above `max_mappings`, and a sub index
 above `max_mappings` gives `NoSuchSubIndex`.
 
+An entry is checked when it is written: the object must allow the direction of the PDO in its
+`pdo_mapping`, and be writable for an RPDO or readable for a TPDO. Otherwise the write is refused with
+abort code 0x06040041 (`UnnallowedPdo`). These are the rules zencan-build applies to the default
+mappings, and they hold in both formats. `pdo_mapping` is `none` when absent from the device config,
+so an object which is only mapped at runtime needs it too.
+
 A mapping entry can only be written while the count is 0, as CiA 301 has clients do: set the count
 to 0, write the entries, then write the count. Writing an entry while the count is not 0 is refused
 with abort code 0x06010000 (`UnsupportedAccess`), so a mapping which was accepted cannot grow past
 the frame afterwards. zencan-client configures PDOs in that order. Stored mappings are restored the
-same way: a stored mapping which does not fit is restored with a count of 0, and a warning is
-logged.
+same way: a stored mapping which does not fit, or which has an entry the node refuses, is restored
+with a count of 0, and a warning is logged.
 
 ### Mapping entries
 
@@ -148,9 +159,9 @@ max_mappings = 64     # 1 to 64, 8 when absent
   figure comes from the frame sizes in the disassembly, it was not measured on hardware.
 - **Changing `max_mappings` of a node with stored mappings.** Mapping objects are restored one sub
   object at a time. Data stored by a firmware with a larger `max_mappings` does not fit a smaller
-  one: the stored count is refused, the entries which fit are restored, and the PDO runs with the
-  default count over the stored entries. Clear the stored configuration when lowering
-  `max_mappings`. Raising it is safe.
+  one: the entries which fit are restored, but the stored count is refused, which leaves the count
+  at 0 and the PDO empty. Clear the stored configuration when lowering `max_mappings`. Raising it is
+  safe.
 
 ### 2. Use the generated frame type in the application
 

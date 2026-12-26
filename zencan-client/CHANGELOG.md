@@ -19,6 +19,9 @@ Human-friendly documentation of releases and what's changed in them for the zenc
 - The CAN transport traits from zencan-common take a frame type parameter which defaults to
   `CanMessage`. The client keeps using classic frames, so existing code is unaffected.
 
+- `NmtMaster` and `BusManager` report a node which has just sent its boot-up message as
+  PreOperational, the state it is in, instead of `Bootup`.
+
 ### Fixed
 
 - `NmtMaster` no longer overwrites a known node when a heartbeat arrives from a lower node ID. The

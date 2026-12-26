@@ -35,6 +35,14 @@
 //!   which were waiting;
 //! - no closer to each other than the inhibit time (object 0x1015, in multiples of 100 µs).
 //!
+//! ## Errors raised by the node
+//!
+//! The node raises one error itself: [`emcy_code::PDO_LENGTH`] (0x8210), with the communication bit
+//! of the error register, when it ignores an RPDO which has less data than its mapping needs. The
+//! first two bytes of information are the number of the RPDO, from 0, and the length received. The
+//! node clears the error when the RPDO which failed last is received with enough data. It takes one
+//! entry of the table of active errors while it is active.
+//!
 //! ## Usage
 //!
 //! The generated object dictionary gives access to the node's [`Emcy`] through its
@@ -55,7 +63,7 @@
 use zencan_common::{
     can::{CanId, CanMessage},
     object_model::ObjectCode,
-    protocol::{error_register, AbortCode, EmcyMessage, NmtState, EMCY_BASE},
+    protocol::{emcy_code, error_register, AbortCode, EmcyMessage, NmtState, EMCY_BASE},
     AtomicCell, NodeId,
 };
 
@@ -85,6 +93,11 @@ pub trait EmcySupport: sealed::Sealed + Send + Sync + 'static {
         now_us: u64,
         send: &mut dyn FnMut(CanMessage) -> bool,
     ) -> bool;
+
+    /// Note that RPDO number `rpdo` was received with `len` bytes, and whether that was enough data
+    /// for its mapping
+    #[doc(hidden)]
+    fn rpdo_received(&self, rpdo: u8, len: u8, accepted: bool);
 }
 
 /// The EMCY support of a node which does not produce EMCY messages
@@ -108,6 +121,9 @@ impl EmcySupport for NoEmcy {
     ) -> bool {
         false
     }
+
+    #[inline(always)]
+    fn rpdo_received(&self, _rpdo: u8, _len: u8, _accepted: bool) {}
 }
 
 /// The reasons why [`Emcy::raise`] can fail
@@ -241,6 +257,9 @@ struct State {
     inhibit_time: u16,
     /// The time at which the last EMCY frame was queued
     last_tx_us: Option<u64>,
+    /// The RPDO which was last ignored because it was too short, until it is received with enough
+    /// data
+    short_rpdo: Option<u8>,
 }
 
 impl State {
@@ -328,6 +347,7 @@ impl<'a> Emcy<'a> {
                 cob_id_unlocked: true,
                 inhibit_time,
                 last_tx_us: None,
+                short_rpdo: None,
             }),
             default_inhibit_time: inhibit_time,
         }
@@ -401,7 +421,7 @@ impl<'a> Emcy<'a> {
     /// # Arguments
     ///
     /// - `code`: The emergency error code, which identifies the error. Its class (high byte) must
-    ///   not be `0x00`. See [`emcy_code`](zencan_common::protocol::emcy_code).
+    ///   not be `0x00`. See [`emcy_code`].
     /// - `register`: The bits the error sets in the error register (object 0x1001) while it is
     ///   active; see [`error_register`]. The generic error bit is always added, and the reserved
     ///   bit 6 is ignored.
@@ -668,6 +688,34 @@ impl EmcySupport for Emcy<'static> {
             sent = Some(queued);
         }
         sent_any
+    }
+
+    fn rpdo_received(&self, rpdo: u8, len: u8, accepted: bool) {
+        // One error stands for all the RPDOs. It follows the one which failed last: if several of
+        // them are too short, the error stays active until that one is received correctly, and is
+        // raised again by the next failure of another.
+        let recovered = self.lock(|_, state| {
+            if !accepted {
+                state.short_rpdo = Some(rpdo);
+                false
+            } else if state.short_rpdo == Some(rpdo) {
+                state.short_rpdo = None;
+                true
+            } else {
+                false
+            }
+        });
+        if !accepted {
+            // If there is no room for the error, there is nothing else to report it with
+            self.raise(
+                emcy_code::PDO_LENGTH,
+                error_register::COMMUNICATION,
+                [rpdo, len, 0, 0, 0],
+            )
+            .ok();
+        } else if recovered {
+            self.clear(emcy_code::PDO_LENGTH);
+        }
     }
 }
 

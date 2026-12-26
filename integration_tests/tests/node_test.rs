@@ -538,8 +538,10 @@ async fn test_boolean_object_access() {
     let test_task = move |_ctx| async move {
         client.write_bool(0x300D, 0, true).await.unwrap();
         assert!(od.object300d().get_value());
+        assert!(client.read_bool(0x300D, 0).await.unwrap());
         client.write_bool(0x300D, 0, false).await.unwrap();
         assert!(!od.object300d().get_value());
+        assert!(!client.read_bool(0x300D, 0).await.unwrap());
     };
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
 }

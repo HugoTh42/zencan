@@ -96,6 +96,18 @@ emcy.clear(emcy_code::TEMPERATURE | 0x01);
 These methods only update the state, under a critical section, and never transmit. They can be
 called from any context, including an interrupt handler.
 
+### Errors raised by the node
+
+The node raises one error itself, `emcy_code::PDO_LENGTH` (0x8210, "PDO not processed due to length
+error" in CiA 301), with the communication bit of the error register. It does so when it ignores an
+RPDO which has less data than its mapping needs. The first two bytes of information are the number of
+the RPDO, from 0, and the length received.
+
+One error stands for all the RPDOs: while it is active, another RPDO which is too short is ignored,
+but not reported. The node clears the error once the RPDO which failed last is received with enough
+data. The error takes one entry of the table of active errors, so count it in
+`max_active_errors`. Applications should leave this code to the node.
+
 ## Objects
 
 | Index  | Type            | Access                    | Description                         |
@@ -182,9 +194,9 @@ removes decoders which were unused from the binary of every node.
 
 A node with `[emcy]` has a static table of `max_active_errors` entries and a ring of
 `history_size` records, plus the state of the producer. With the default sizes (8 and 8), enabling
-EMCY costs about 3.8 kB of flash and 164 bytes of RAM on `stm32l5-minimal` (thumbv8m), and about
-4.5 kB and 168 bytes on `stm32g0-lilos-node` (thumbv6m), before any call of `raise` in the
-application.
+EMCY costs about 4.8 kB of flash and 172 bytes of RAM on `stm32l5-minimal` (thumbv8m), and about
+5.1 kB and 176 bytes on `stm32g0-lilos-node` (thumbv6m). This includes `raise` and `clear`, which
+the node uses itself.
 
 ## Receiving EMCY messages
 

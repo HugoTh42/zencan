@@ -12,7 +12,13 @@ use crate::{
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
-fn pdo_default(cfg: Option<&PdoDefaultConfig>) -> TokenStream {
+/// The defaults of a PDO, marked for its direction so that the node checks the objects mapped to it
+fn pdo_default(cfg: Option<&PdoDefaultConfig>, transmit: bool) -> TokenStream {
+    let direction = if transmit {
+        quote!(for_tpdo)
+    } else {
+        quote!(for_rpdo)
+    };
     if let Some(cfg) = cfg {
         let PdoDefaultConfig {
             cob_id,
@@ -24,9 +30,9 @@ fn pdo_default(cfg: Option<&PdoDefaultConfig>) -> TokenStream {
             mappings,
         } = cfg;
         let mappings = mappings.iter().map(|m| m.to_object_value());
-        quote!(const { &PdoDefaults::new(#cob_id, #extended, #add_node_id, #enabled, #rtr_disabled, #transmission_type, &[#(#mappings),*]) })
+        quote!(const { &PdoDefaults::new(#cob_id, #extended, #add_node_id, #enabled, #rtr_disabled, #transmission_type, &[#(#mappings),*]).#direction() })
     } else {
-        quote!(&PdoDefaults::DEFAULT)
+        quote!(const { &PdoDefaults::DEFAULT.#direction() })
     }
 }
 
@@ -226,11 +232,11 @@ fn generate(dev: &DeviceConfig) -> Result<TokenStream, CompileError> {
     let nr = dev.pdos.num_rpdo as usize;
     let nt = dev.pdos.num_tpdo as usize;
     let rp = (0..nr).map(|i| {
-        let defaults = pdo_default(dev.pdos.rpdo_defaults.get(&i));
+        let defaults = pdo_default(dev.pdos.rpdo_defaults.get(&i), false);
         quote!(rpdo_ptr.add(#i).write(Pdo::new(&LOOKUP, &NMT, &rpdo_data[#i], #defaults));)
     });
     let tp = (0..nt).map(|i| {
-        let defaults = pdo_default(dev.pdos.tpdo_defaults.get(&i));
+        let defaults = pdo_default(dev.pdos.tpdo_defaults.get(&i), true);
         quote!(tpdo_ptr.add(#i).write(Pdo::new(&LOOKUP, &NMT, &tpdo_data[#i], #defaults));)
     });
     Ok(quote! {

@@ -13,7 +13,10 @@ use serial_test::serial;
 use zencan_client::{nmt_master::NmtMaster, EmcyListener};
 use zencan_common::{
     can::{AsyncCanReceiver, AsyncCanSender, CanId, CanMessage},
-    protocol::{emcy_code, error_register, EmcyMessage},
+    protocol::{
+        emcy_code, error_register, EmcyMessage, LssRequest, LssState, NmtCommand,
+        NmtCommandSpecifier, NmtState, LSS_RESP_ID,
+    },
 };
 use zencan_node::{emcy::EmcyError, object_dict::ObjectAccess as _};
 
@@ -785,4 +788,123 @@ async fn recv(listener: &mut EmcyListener<SimBusReceiver>) -> EmcyMessage {
         .await
         .expect("No EMCY message received")
         .unwrap()
+}
+
+/// Take the frames waiting in the mailbox of the node, as a CAN driver would
+fn take_frames() -> Vec<CanMessage> {
+    let mbox = object_dict5::get_od().node_mbox();
+    std::iter::from_fn(|| mbox.next_transmit_message()).collect()
+}
+
+/// EMCY messages leave the node in the order of the events, also when the driver takes some of them
+/// while others are being queued
+///
+/// Otherwise the last message received could be an error reset while an error is active.
+#[serial]
+#[test]
+fn test_messages_leave_in_order_of_events() {
+    let _clean = CleanState::new();
+    let mbox = object_dict5::get_od().node_mbox();
+    let mut node = new_node(NodeId::new(NODE_ID).unwrap());
+    node.process(0);
+    take_frames();
+
+    emcy().raise(CODE_A, 0, [0; 5]).unwrap();
+    emcy().clear(CODE_A);
+    node.process(1);
+    // The driver takes one frame, which leaves a free slot before the one which waits
+    let mut frames = vec![mbox.next_transmit_message().unwrap()];
+    emcy().raise(CODE_B, 0, [0; 5]).unwrap();
+    node.process(2);
+    frames.extend(take_frames());
+
+    let codes: Vec<u16> = frames
+        .iter()
+        .map(|frame| EmcyMessage::try_from(*frame).unwrap().error_code)
+        .collect();
+    assert_eq!(vec![CODE_A, emcy_code::NO_ERROR, CODE_B], codes);
+}
+
+/// An LSS request received while the transmit queue is full is answered once there is room
+#[serial]
+#[test]
+fn test_lss_response_survives_emcy_burst() {
+    let _clean = CleanState::new();
+    let mbox = object_dict5::get_od().node_mbox();
+    let mut node = new_node(NodeId::new(NODE_ID).unwrap());
+    node.process(0);
+    let configure = LssRequest::SwitchModeGlobal {
+        mode: LssState::Configuring as u8,
+    };
+    mbox.store_message(configure.into()).unwrap();
+    node.process(1);
+    take_frames();
+
+    for code in [CODE_A, CODE_B, CODE_C, CODE_D] {
+        emcy().raise(code, 0, [0; 5]).unwrap();
+    }
+    node.process(2);
+    mbox.store_message(LssRequest::InquireNodeId.into())
+        .unwrap();
+    node.process(3);
+    let emcy_id = CanId::std(EMCY_ID);
+    assert_eq!(emcy_id, mbox.next_transmit_message().unwrap().id());
+    node.process(4);
+    let ids: Vec<CanId> = take_frames().iter().map(|frame| frame.id()).collect();
+    assert_eq!(vec![emcy_id, emcy_id, emcy_id, LSS_RESP_ID], ids);
+}
+
+/// An RPDO which is too short is ignored and reported, until it is received with enough data
+#[serial]
+#[test]
+fn test_short_rpdo_raises_pdo_length_error() {
+    const RPDO_ID: CanId = CanId::std(0x200 + NODE_ID as u16);
+
+    let _clean = CleanState::new();
+    let od = object_dict5::get_od();
+    let mbox = od.node_mbox();
+    let mut node = new_node(NodeId::new(NODE_ID).unwrap());
+    node.process(0);
+    let start = NmtCommand {
+        cs: NmtCommandSpecifier::Start,
+        node: NODE_ID,
+    };
+    mbox.store_message(start.into()).unwrap();
+    node.process(1);
+    assert_eq!(NmtState::Operational, node.nmt_state());
+    od.object2001().set_value(0x1234);
+    take_frames();
+
+    // 3 bytes instead of 4, twice: nothing is written, and the error is reported once
+    for now in [2, 4] {
+        mbox.store_message(CanMessage::new(RPDO_ID, &[1, 2, 3]))
+            .unwrap();
+        assert!(!node.process(now));
+        node.process(now + 1);
+        assert_eq!(0x1234, od.object2001().get_value());
+    }
+    let register = error_register::GENERIC | error_register::COMMUNICATION;
+    let frames = take_frames();
+    assert_eq!(1, frames.len());
+    assert_eq!(
+        EmcyMessage {
+            node: NODE_ID,
+            error_code: emcy_code::PDO_LENGTH,
+            error_register: register,
+            data: [0, 3, 0, 0, 0],
+        },
+        EmcyMessage::try_from(frames[0]).unwrap()
+    );
+    assert!(emcy().is_active(emcy_code::PDO_LENGTH));
+
+    // Enough data: the RPDO is applied, and the error is cleared
+    mbox.store_message(CanMessage::new(RPDO_ID, &[1, 2, 3, 4]))
+        .unwrap();
+    assert!(node.process(6));
+    assert_eq!(0x0403_0201, od.object2001().get_value());
+    assert!(!emcy().is_active(emcy_code::PDO_LENGTH));
+    node.process(7);
+    let frames = take_frames();
+    assert_eq!(1, frames.len());
+    assert!(EmcyMessage::try_from(frames[0]).unwrap().is_error_reset());
 }

@@ -351,7 +351,7 @@ impl<S: AsyncCanSender + Sync + Send> BusManager<S> {
                                     e.insert(NodeInfo::new(node_id.raw()));
                                 } else {
                                     let node = nodes.get_mut(&id_num).unwrap();
-                                    node.nmt_state = Some(heartbeat.state);
+                                    node.nmt_state = Some(heartbeat.node_state());
                                     node.last_seen = Instant::now();
                                 }
                             } else {

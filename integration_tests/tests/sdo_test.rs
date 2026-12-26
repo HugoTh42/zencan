@@ -330,3 +330,41 @@ async fn test_application_callbacks_unregistered() {
     };
     test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
 }
+
+/// Block uploads of values which fill their last segment or not, each one followed by another
+/// request
+#[tokio::test]
+#[serial_test::serial]
+async fn test_consecutive_block_uploads() {
+    const NODE_ID: u8 = 1;
+    let od = object_dict1::get_od();
+    let mut bus = SimBus::new();
+    bus.add_node(od.node_mbox());
+    let mut node = Node::new(
+        NodeId::new(NODE_ID).unwrap(),
+        Callbacks::new(),
+        od.node_mbox(),
+        od.node_state(),
+        od,
+    );
+    let mut client = get_sdo_client(&mut bus, NODE_ID);
+
+    let test_task = move |mut ctx: TestContext| async move {
+        // Two sub-blocks
+        let data: Vec<u8> = (0..1200).map(|i| i as u8).collect();
+        client.block_download(0x3006, 0, &data).await.unwrap();
+        assert_eq!(data, client.block_upload(0x3006, 0).await.unwrap());
+        // Give the node the time to answer the end of the upload, which it must not do
+        ctx.wait_for_process(2).await;
+
+        for value in ["abcdef", "abcdefg", "abcdefgh", "abcdefghijklmn"] {
+            client.download(0x2002, 0, value.as_bytes()).await.unwrap();
+            let read = client.block_upload(0x2002, 0).await.unwrap();
+            assert_eq!(value.as_bytes(), read);
+            ctx.wait_for_process(2).await;
+        }
+        assert_eq!(1234, client.read_u32(0x1018, 1).await.unwrap());
+    };
+
+    test_with_background_process(&mut [&mut node], &mut bus, test_task).await;
+}

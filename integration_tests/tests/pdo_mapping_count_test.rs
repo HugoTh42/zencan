@@ -241,12 +241,12 @@ async fn test_fd_mapping_sub_index_limit() {
     let mut client = get_fd_sdo_client(&mut bus, FD_NODE_ID);
 
     let test_task = move |_ctx: TestContext| async move {
-        for mapping in [TPDO_MAPPING, RPDO_MAPPING] {
+        for (mapping, object) in [(TPDO_MAPPING, 0x2000), (RPDO_MAPPING, 0x2100)] {
             // Sub 64 exists
             client.write_u8(mapping, 0, 0).await.unwrap();
             client.read_u32(mapping, 64).await.unwrap();
             client
-                .write_u32(mapping, 64, entry(0x2000, 1, 8))
+                .write_u32(mapping, 64, entry(object, 1, 8))
                 .await
                 .unwrap();
 
@@ -258,7 +258,7 @@ async fn test_fd_mapping_sub_index_limit() {
             assert_eq!(
                 abort(mapping, 65, AbortCode::NoSuchSubIndex),
                 client
-                    .write_u32(mapping, 65, entry(0x2000, 1, 8))
+                    .write_u32(mapping, 65, entry(object, 1, 8))
                     .await
                     .unwrap_err()
             );
